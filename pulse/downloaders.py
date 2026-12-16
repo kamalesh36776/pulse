@@ -1,0 +1,547 @@
+"""Download implementations: Telegram file, magnet, torrent, HTTP, Drive.
+
+Each downloader receives a :class:`JobContext` and either returns
+(job done), raises ``asyncio.CancelledError`` (user cancelled), or raises
+``RuntimeError`` (the worker retries up to MAX_RETRIES).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import jellyfin as jellyfin_mod
+from .format import bar, card, eta_str, human_size, md_escape
+from .rename import rename_media_files, safe_join, smart_rename
+
+log = logging.getLogger(__name__)
+
+TG_CHUNK_SIZE = 512 * 1024  # Telegram API per-part limit; resume aligns to it
+
+
+@dataclass
+class JobContext:
+    """Everything a downloader needs, injected by the bot service."""
+
+    job_id: int
+    event: Any                      # Telethon message event (or None on recovery)
+    dest: str
+    meta: dict[str, Any]
+    settings: Any
+    store: Any                      # jobs.JobStore
+    aria: Any                       # aria2_client.Aria2
+    tg: Any                         # Telethon client
+    active: dict[int, dict]         # shared active-job registry
+    reply: Callable[..., Awaitable[Any]]
+    edit: Callable[..., Awaitable[None]]
+    env: dict[str, str] = field(default_factory=dict)
+
+    def paused(self) -> bool:
+        return bool(self.active.get(self.job_id, {}).get("paused"))
+
+    def user_cancelled(self) -> bool:
+        """True only for an explicit user cancel (not bot shutdown)."""
+        if self.active.get(self.job_id, {}).get("cancelled"):
+            return True
+        return self.store.get_state(self.job_id) == "cancel-requested"
+
+    def cancelled(self) -> bool:
+        """True when cancelled via Telegram or the web panel."""
+        if self.active.get(self.job_id, {}).get("cancelled"):
+            return True
+        return self.store.get_state(self.job_id) == "cancel-requested"
+
+    def refresh_jellyfin(self) -> None:
+        jellyfin_mod.refresh_library(
+            self.env.get("JELLYFIN_URL"), self.env.get("JELLYFIN_KEY")
+        )
+
+
+def check_disk(dest: str, min_free_gb: int) -> None:
+    """Refuse to start when the destination volume is nearly full."""
+    os.makedirs(dest, exist_ok=True)
+    if shutil.disk_usage(dest).free < min_free_gb * 1024**3:
+        raise RuntimeError(f"⚠️ Less than {min_free_gb}GB free on disk!")
+
+
+def _delete_partial_files(paths, dest: str) -> int:
+    """Delete a cancelled job's partial files (+ .aria2 controls).
+
+    Only files inside ``dest`` are touched; empty folders left behind
+    by a torrent are pruned up to (not including) ``dest`` itself.
+    """
+    root = Path(dest).resolve()
+    removed = 0
+    for item in paths or []:
+        try:
+            path = Path(item).resolve()
+            if not path.is_relative_to(root):
+                continue
+            for candidate in (path, path.with_name(path.name + ".aria2")):
+                if candidate.is_file():
+                    candidate.unlink()
+                    removed += 1
+            parent = path.parent
+            while parent != root and parent.is_relative_to(root):
+                try:
+                    parent.rmdir()  # only succeeds when empty
+                except OSError:
+                    break
+                parent = parent.parent
+        except OSError as exc:
+            log.warning("Cancel cleanup could not remove %s: %s", item, exc)
+    return removed
+
+
+async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
+                       icon: str, title: str) -> None:
+    """Follow an aria2 download to completion, updating card + DB progress."""
+    gid = download.gid
+    fail_count = 0
+    last_ui = 0.0
+    poll_interval = 2.0  # adaptive: fast while resolving, slower while transferring
+    dest_name = Path(ctx.dest).name
+    try:
+        while True:
+            # Sleep in short slices so cancellation stays responsive
+            # without busy-polling the aria2 RPC.
+            waited = 0.0
+            while waited < poll_interval:
+                await asyncio.sleep(0.5)
+                waited += 0.5
+                if ctx.cancelled():
+                    raise asyncio.CancelledError()
+
+            try:
+                current = ctx.aria.get(gid)
+                fail_count = 0
+            except Exception as exc:
+                fail_count += 1
+                log.warning("aria2 poll failed for job #%s (%s/3): %s",
+                            ctx.job_id, fail_count, exc)
+                if fail_count >= 3:
+                    raise RuntimeError(
+                        "Lost connection to aria2c — will retry on restart."
+                    ) from exc
+                continue
+
+            if current.has_failed or getattr(current, "is_removed", False):
+                error = current.error_message or "aria2c reported download failure."
+                ctx.aria.remove(gid, files=False)
+                raise RuntimeError(error)
+
+            # Magnet metadata completes first under its own GID, followed by
+            # the real download GID. Follow it and persist for restart resume.
+            follow_ids = getattr(current, "followed_by_ids", None) or []
+            if follow_ids:
+                gid = follow_ids[0]
+                ctx.meta["gid"] = gid
+                ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+                if ctx.job_id in ctx.active:
+                    ctx.active[ctx.job_id]["gid"] = gid
+                continue
+
+            is_metadata = bool(getattr(current, "is_metadata", False))
+            bytes_done = bool(current.total_length) and (
+                current.completed_length >= current.total_length
+            )
+            if (current.is_complete or bytes_done) and not is_metadata:
+                ctx.aria.remove(gid, files=False)
+                display_name = getattr(current, "name", "") or ""
+                # Rename + Jellyfin-organise for every aria2 type
+                # (magnet, torrent, HTTP, Drive), not just torrents.
+                try:
+                    paths = [f.path for f in current.files]
+                except Exception as exc:
+                    log.warning("Could not read download file list: %s", exc)
+                    paths = []
+                renamed = rename_media_files(paths, ctx.dest)
+                if len(renamed) == 1:
+                    display_name = renamed[0]
+                elif renamed:
+                    display_name = (
+                        f"{Path(display_name).name} ({len(renamed)} files renamed)"
+                    )
+                ctx.store.patch_meta(
+                    ctx.job_id, name=display_name, progress=100,
+                    done_bytes=current.total_length,
+                    total_bytes=current.total_length, speed=0,
+                )
+                ctx.store.set_state(ctx.job_id, "done")
+                for _p in paths:  # own .aria2 controls only
+                    Path(str(_p) + ".aria2").unlink(missing_ok=True)
+                await ctx.edit(msg, card("✅", "Complete", ctx.job_id, [
+                    f"📄 `{md_escape(display_name)}`",
+                    f"📦 `{human_size(current.total_length)}`",
+                    f"📂 `{dest_name}`",
+                ]), force=True)
+                ctx.refresh_jellyfin()
+                return
+
+            # Back off once bytes are flowing; UI edits are throttled anyway.
+            poll_interval = 5.0 if current.total_length else 2.0
+            if current.total_length and time.time() - last_ui >= ctx.settings.ui_secs:
+                last_ui = time.time()
+                pct = current.completed_length / current.total_length * 100
+                speed = current.download_speed
+                remaining = (current.total_length - current.completed_length) / (speed + 0.001)
+                peers = getattr(current, "connections", 0) or 0
+                rows = [
+                    f"📄 `{md_escape(smart_rename(current.name))}`",
+                    f"📊 `{bar(pct)}`",
+                    f"📈 **{pct:.1f}%** · `{human_size(current.completed_length)}`"
+                    f" / `{human_size(current.total_length)}`",
+                    f"⚡ `{human_size(speed)}/s`  ⏱ `{eta_str(remaining)}`",
+                ]
+                if icon == "🧲" and peers:
+                    rows.append(f"🟢 **{peers}** peers")
+                rows.append(f"📂 `{dest_name}`")
+                await ctx.edit(msg, card(icon, title, ctx.job_id, rows))
+                ctx.store.patch_meta(
+                    ctx.job_id, name=getattr(current, "name", ""), gid=gid,
+                    progress=round(pct, 1), done_bytes=current.completed_length,
+                    total_bytes=current.total_length, speed=speed,
+                )
+    except asyncio.CancelledError:
+        try:
+            paths = [f.path for f in ctx.aria.get(gid).files]
+        except Exception:
+            paths = []
+        if ctx.user_cancelled():
+            ctx.aria.remove(gid, files=True)
+            removed = _delete_partial_files(paths, ctx.dest)
+        else:  # shutdown/restart: keep partials so it resumes
+            removed = 0
+        log.info("Job #%s cancelled; removed %d partial file(s)",
+                 ctx.job_id, removed)
+        await ctx.edit(
+            msg, card("❌", "Cancelled", ctx.job_id, [
+                f"📂 `{dest_name}`",
+                "🧹 Partial files cleared." if ctx.user_cancelled()
+                else "⏸ Paused for restart — will resume.",
+            ]),
+            force=True,
+        )
+        raise
+
+
+async def _resume_or_add(ctx: JobContext, msg: Any, icon: str, title: str,
+                         add: Callable[[], Any]) -> None:
+    """Resume a previous aria2 GID when possible, else add a fresh download."""
+    if ctx.meta.get("gid"):
+        try:
+            download = ctx.aria.get(ctx.meta["gid"])
+            if ctx.job_id in ctx.active:
+                ctx.active[ctx.job_id]["gid"] = download.gid
+            await _watch_aria2(ctx, msg, download, icon, title)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.info("Job #%s: old GID unusable (%s); re-adding", ctx.job_id, exc)
+    download = add()
+    ctx.meta["gid"] = download.gid
+    ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+    if ctx.job_id in ctx.active:
+        ctx.active[ctx.job_id]["gid"] = download.gid
+    await _watch_aria2(ctx, msg, download, icon, title)
+
+
+async def magnet_dl(ctx: JobContext) -> None:
+    msg = await ctx.reply(ctx.event, card("🧲", "Queuing Magnet", ctx.job_id, [
+        f"📂 `{Path(ctx.dest).name}`", "⏳ Connecting to aria2c...",
+    ]))
+    await _resume_or_add(ctx, msg, "🧲", "Torrent",
+                         lambda: ctx.aria.add_magnet(ctx.meta["url"], ctx.dest))
+
+
+async def _recover_event(ctx: JobContext) -> Any:
+    """Re-fetch the original Telegram message after a restart."""
+    event = ctx.event
+    if event is not None and getattr(event, "document", None):
+        return event
+    chat_id, msg_id = ctx.meta.get("chat_id"), ctx.meta.get("msg_id")
+    if chat_id and msg_id:
+        try:
+            return await ctx.tg.get_messages(chat_id, ids=msg_id)
+        except Exception as exc:
+            log.warning("Job #%s: could not recover message: %s", ctx.job_id, exc)
+    return None
+
+
+async def torrent_dl(ctx: JobContext) -> None:
+    event = await _recover_event(ctx)
+    if event is None or not getattr(event, "document", None):
+        raise RuntimeError("Torrent attachment is unavailable.")
+    ctx.event = event
+    msg = await ctx.reply(event, card("🧲", "Starting torrent", ctx.job_id, [
+        f"📂 `{Path(ctx.dest).name}`", "⏳ Adding torrent to aria2...",
+    ]))
+    if ctx.meta.get("gid"):
+        await _resume_or_add(ctx, msg, "🧲", "Torrent", lambda: None)
+        return
+    fd, torrent_path = tempfile.mkstemp(
+        prefix="torrent-", suffix=".torrent", dir=str(ctx.settings.data_dir)
+    )
+    os.close(fd)
+    try:
+        result = await event.download_media(file=torrent_path)
+        if not result or not os.path.exists(torrent_path) or os.path.getsize(torrent_path) == 0:
+            raise RuntimeError("Telegram returned an empty torrent attachment.")
+        download = ctx.aria.add_torrent(torrent_path, ctx.dest)
+    finally:
+        try:
+            os.remove(torrent_path)
+        except FileNotFoundError:
+            pass
+    ctx.meta["gid"] = download.gid
+    ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+    if ctx.job_id in ctx.active:
+        ctx.active[ctx.job_id]["gid"] = download.gid
+    await _watch_aria2(ctx, msg, download, "🧲", "Torrent")
+
+
+async def http_dl(ctx: JobContext) -> None:
+    raw_name = Path(ctx.meta["url"].split("?")[0]).name or f"dl_{int(time.time())}"
+    name = smart_rename(raw_name)
+    msg = await ctx.reply(ctx.event, card("🌐", "HTTP Transfer", ctx.job_id, [
+        f"📄 `{md_escape(name)}`", f"📂 `{Path(ctx.dest).name}`",
+        "⏳ Starting aria2c...",
+    ]))
+    await _resume_or_add(
+        ctx, msg, "🌐", "HTTP",
+        lambda: ctx.aria.add_uris([ctx.meta["url"]], ctx.dest, out=name),
+    )
+
+
+async def gdrive_dl(ctx: JobContext) -> None:
+    url = ctx.meta["url"]
+    dest_name = Path(ctx.dest).name
+    msg = await ctx.reply(ctx.event, card("☁️", "Google Drive", ctx.job_id, [
+        f"📂 `{dest_name}`", "⏳ Trying aria2c + cookies...",
+    ]))
+
+    cookies_file = ctx.settings.data_dir / "gdrive_cookies.txt"
+    if cookies_file.exists():
+        try:
+            download = ctx.aria.add_uris(
+                [url], ctx.dest,
+                extra_options={"load-cookies": str(cookies_file)},
+            )
+            ctx.meta["gid"] = download.gid
+            ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+            if ctx.job_id in ctx.active:
+                ctx.active[ctx.job_id]["gid"] = download.gid
+            await ctx.edit(msg, card("☁️", "Google Drive", ctx.job_id, [
+                f"📂 `{dest_name}`", "⚡ Downloading via aria2c + cookies...",
+            ]))
+            await _watch_aria2(ctx, msg, download, "☁️", "GDrive")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("aria2c GDrive attempt failed (%s), falling back to gdown", exc)
+
+    await ctx.edit(msg, card("☁️", "Google Drive", ctx.job_id, [
+        f"📂 `{dest_name}`", "⏳ Falling back to gdown...",
+        "_(Place `gdrive_cookies.txt` in bot dir for faster downloads)_",
+    ]))
+
+    before = {str(p) for p in Path(ctx.dest).rglob("*") if p.is_file()}
+    gdown_bin = shutil.which("gdown") or str(ctx.settings.data_dir / "venv/bin/gdown")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            gdown_bin, "--fuzzy", url, "-O", ctx.dest + "/", "--quiet",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "gdown is not installed or not in PATH. Install via: pip install gdown"
+        ) from exc
+
+    if ctx.job_id in ctx.active:
+        ctx.active[ctx.job_id]["process"] = process
+    last_ui = time.time()
+    try:
+        while True:
+            if ctx.cancelled():
+                raise asyncio.CancelledError()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+                break
+            except TimeoutError:
+                if time.time() - last_ui >= ctx.settings.ui_secs:
+                    last_ui = time.time()
+                    await ctx.edit(msg, card("☁️", "Downloading", ctx.job_id, [
+                        f"📂 `{dest_name}`", "⏳ gdown in progress...",
+                    ]))
+        if process.returncode == 0:
+            new_files = [p for p in Path(ctx.dest).rglob("*")
+                         if p.is_file() and str(p) not in before]
+            renamed = rename_media_files(new_files, ctx.dest)
+            ctx.store.set_state(ctx.job_id, "done")
+            await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
+                f"📂 `{dest_name}`",
+            ]), force=True)
+            ctx.refresh_jellyfin()
+        else:
+            raise RuntimeError(
+                "gdown exited with non-zero — check link/permissions or add cookies."
+            )
+    except asyncio.CancelledError:
+        try:
+            process.terminate()
+            await asyncio.sleep(0.5)
+            process.kill()
+        except ProcessLookupError:
+            pass
+        if ctx.user_cancelled():
+            new_files = [p for p in Path(ctx.dest).rglob("*")
+                         if p.is_file() and str(p) not in before]
+            _delete_partial_files(new_files, ctx.dest)
+        await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
+            f"📂 `{dest_name}`", "🧹 Partial files cleared.",
+        ]), force=True)
+        raise
+
+
+async def file_dl(ctx: JobContext) -> None:
+    """Telegram document download: sequential stream, resume-safe .part file.
+
+    A single ``iter_download`` stream is used deliberately — parallel
+    offset streams corrupt files (chunks don't stop cleanly at boundaries)
+    and invite FloodWaits. Resume offsets align to TG_CHUNK_SIZE.
+    """
+    event = await _recover_event(ctx)
+    if event is None or not getattr(event, "document", None):
+        ctx.store.set_state(ctx.job_id, "failed")
+        await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
+                                   ["Original message no longer accessible after restart."]))
+        return
+    ctx.event = event
+
+    raw_name = next(
+        (getattr(a, "file_name", None) for a in event.document.attributes
+         if hasattr(a, "file_name")),
+        None,
+    ) or f"tg_{event.id}"
+    name = smart_rename(raw_name)
+    final = safe_join(ctx.dest, name)
+    part = final.with_name(final.name + ".part")
+    total = getattr(event.document, "size", 0) or 0
+
+    if final.exists() and total and final.stat().st_size == total:
+        ctx.store.set_state(ctx.job_id, "done")
+        await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
+            f"📄 `{md_escape(name)}`", "File already exists with correct size.",
+        ]))
+        ctx.refresh_jellyfin()
+        return
+
+    already = 0
+    if part.exists():
+        raw_size = part.stat().st_size
+        if raw_size > 0:
+            already = (raw_size // TG_CHUNK_SIZE) * TG_CHUNK_SIZE
+            if already != raw_size:
+                os.truncate(part, already)
+            log.info("Resuming %s from %s / %s",
+                     name, human_size(already), human_size(total))
+
+    msg = await ctx.reply(event, card(
+        "▶️" if already else "⬇️", "Downloading", ctx.job_id, [
+            f"📄 `{md_escape(name)}`",
+            *([f"⏩ Resuming from `{human_size(already)}`"] if already else []),
+            f"📂 `{Path(ctx.dest).name}`", "🚀 Connecting...",
+        ]))
+
+    start = time.time()
+    last_ui = 0.0
+    current = already
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
+    os.lseek(fd, already, os.SEEK_SET)
+    try:
+        async for chunk in ctx.tg.iter_download(
+            event.document, offset=already, request_size=TG_CHUNK_SIZE
+        ):
+            if ctx.cancelled():
+                raise asyncio.CancelledError()
+            while ctx.paused():
+                await asyncio.sleep(1)
+                if ctx.cancelled():
+                    raise asyncio.CancelledError()
+            os.write(fd, chunk)
+            current += len(chunk)
+            await asyncio.sleep(0)  # keep Telethon keepalives fed
+            now = time.time()
+            if now - last_ui >= ctx.settings.ui_secs:
+                last_ui = now
+                speed = (current - already) / (now - start + 0.001)
+                pct = (current / total * 100) if total else 100.0
+                await ctx.edit(msg, card("⬇️", "Downloading", ctx.job_id, [
+                    f"📄 `{md_escape(name)}`",
+                    f"📊 `{bar(pct)}`",
+                    f"📈 **{pct:.1f}%** · `{human_size(current)}` / `{human_size(total)}`",
+                    f"⚡ `{human_size(speed)}/s`  "
+                    f"⏱ `{eta_str((total - current) / (speed + 0.001))}`",
+                    f"📂 `{Path(ctx.dest).name}`",
+                ]))
+                ctx.store.patch_meta(
+                    ctx.job_id, name=name, progress=round(pct, 1),
+                    done_bytes=current, total_bytes=total, speed=speed,
+                )
+    except asyncio.CancelledError:
+        os.close(fd)
+        fd = -1
+        if ctx.user_cancelled():
+            _delete_partial_files([part], ctx.dest)
+        await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
+            f"📄 `{md_escape(name)}`",
+            "🧹 Partial file cleared." if ctx.user_cancelled()
+            else f"⏸ Saved `{human_size(current)}` — resumes after restart.",
+        ]), force=True)
+        raise
+    except Exception as exc:
+        os.close(fd)
+        fd = -1
+        raise RuntimeError(f"Download stream error: {exc}") from exc
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+    actual = part.stat().st_size
+    if total and actual != total:
+        part.unlink()
+        raise RuntimeError(
+            f"Size mismatch: expected {human_size(total)}, got "
+            f"{human_size(actual)}. Deleted .part — will retry."
+        )
+    os.replace(part, final)
+    renamed = rename_media_files([final], ctx.dest)
+    if renamed:
+        name = renamed[0]
+    speed = (total - already) / (time.time() - start + 0.001)
+    ctx.store.set_state(ctx.job_id, "done")
+    await ctx.edit(msg, card("✅", "Complete", ctx.job_id, [
+        f"📄 `{md_escape(name)}`", f"📦 `{human_size(total)}`",
+        f"⚡ avg `{human_size(speed)}/s`", f"📂 `{Path(ctx.dest).name}`",
+    ]), force=True)
+    ctx.refresh_jellyfin()
+
+
+DOWNLOADERS = {
+    "magnet": magnet_dl,
+    "torrent": torrent_dl,
+    "http": http_dl,
+    "gdrive": gdrive_dl,
+    "file": file_dl,
+}
