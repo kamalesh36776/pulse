@@ -1,0 +1,717 @@
+"""Telegram bot service: handler, queue, workers, recovery, shutdown.
+
+Run with ``python -m pulse.bot`` (the panel spawns it this way).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from .aria2_client import Aria2, ensure_aria2_daemon
+from .commands import HELP_TEXT, classify_url, parse_message
+from .config import Settings, parse_channel_ids
+from .downloaders import DOWNLOADERS, JobContext, check_disk
+from .format import bar, card, eta_str, human_size, md_escape
+from .jobs import JobStore
+
+log = logging.getLogger("pulse.bot")
+
+
+def _performance_warnings() -> list[str]:
+    warnings = []
+    try:
+        import cryptg  # noqa: F401
+    except ImportError:
+        warnings.append("cryptg missing (Telegram decryption uses slower Python code)")
+    try:
+        import uvloop  # noqa: F401
+    except ImportError:
+        warnings.append("uvloop missing (higher CPU overhead)")
+    return warnings
+
+
+
+class _BotApiMessage:
+    """Minimal message handle so edit() works on Bot-API cards."""
+
+    def __init__(self, service, chat_id, message_id):
+        self._service = service
+        self.chat_id = chat_id
+        self.id = message_id
+
+    async def edit(self, text, parse_mode=None, buttons=None):
+        await self._service._bot_api("editMessageText", {
+            "chat_id": self.chat_id, "message_id": self.id,
+            "text": text.replace("**", "*"), "parse_mode": "Markdown",
+            "reply_markup": buttons,
+        })
+
+class BotService:
+    """Owns the Telegram client, job queue and worker pool."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.env = settings.env_values()
+        try:
+            self.api_id = int(self.env.get("TG_API_ID") or "")
+            self.api_hash = self.env.get("TG_API_HASH") or ""
+            self.channel_ids = parse_channel_ids(self.env.get("TG_CHANNEL_ID", ""))
+            if not self.api_hash or not self.channel_ids:
+                raise ValueError("empty TG_API_HASH or TG_CHANNEL_ID")
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(
+                f"Missing or invalid TG_API_ID, TG_API_HASH, or TG_CHANNEL_ID: {exc}"
+            ) from exc
+        self.phone = self.env.get("TG_PHONE")
+        if not self.phone:
+            raise SystemExit("TG_PHONE missing — bot cannot authenticate without it")
+
+        self.store = JobStore(settings.jobs_db)
+        self.aria = Aria2(settings.aria2_host, settings.aria2_port,
+                          self.env.get("ARIA2_SECRET", ""))
+        self.current_folder: Path = settings.initial_folder()
+        self.queue: deque[tuple[Any, str, dict, int]] = deque()
+        self.active: dict[int, dict] = {}
+        self._queue_event = asyncio.Event()
+        self._last_edit: dict[int, float] = {}
+        self._stopping = False
+        self.tg = self._make_client()
+        # Optional BotFather companion: user accounts cannot send inline
+        # buttons, a bot account can. When TG_BOT_TOKEN is set, cards are
+        # posted by the bot with ⏸/▶️/❌ buttons; otherwise text controls.
+        self.bot_token = (self.env.get("TG_BOT_TOKEN") or "").strip()
+        self.bot_tg = None
+        self.channel_peer = None
+        self.owner_id: int | None = None
+
+    def _make_client(self) -> Any:
+        from telethon import TelegramClient
+        from telethon.network.connection.tcpfull import ConnectionTcpFull
+
+        return TelegramClient(
+            str(self.settings.session_file), self.api_id, self.api_hash,
+            connection=ConnectionTcpFull,
+            auto_reconnect=True,
+            connection_retries=999999,
+            retry_delay=5,
+            request_retries=10,
+            flood_sleep_threshold=120,
+        )
+
+    def _buttons_for(self, text: str):
+        """Bot API inline keyboard for a card, or None."""
+        if not self.bot_token:
+            return None
+        import re
+        if text.startswith("🎛"):
+            return {"inline_keyboard": [[
+                {"text": "⏸ Pause all", "callback_data": "pulse:pause:all"},
+                {"text": "▶️ Resume all", "callback_data": "pulse:resume:all"},
+                {"text": "❌ Cancel all", "callback_data": "pulse:cancel:all"},
+            ]]}
+        match = re.search(r"#(\d+)", text)
+        if not match or any(w in text for w in
+                            ("Complete", "Failed", "Cancelled", "Skipped")):
+            return None
+        job_id = int(match.group(1))
+        paused = bool(self.active.get(job_id, {}).get("paused"))
+        toggle = ({"text": "▶️ Resume",
+                   "callback_data": f"pulse:resume:{job_id}"} if paused else
+                  {"text": "⏸ Pause",
+                   "callback_data": f"pulse:pause:{job_id}"})
+        return {"inline_keyboard": [[
+            toggle,
+            {"text": "❌ Cancel", "callback_data": f"pulse:cancel:{job_id}"},
+        ]]}
+
+    async def _bot_api(self, method: str, payload: dict):
+        """Call the Telegram Bot API (stdlib, off the event loop)."""
+        import json as _json
+        import urllib.request
+
+        def _call():
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{self.bot_token}/{method}",
+                data=_json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                return _json.loads(resp.read())
+
+        result = await asyncio.to_thread(_call)
+        if not result.get("ok"):
+            raise RuntimeError(f"Bot API {method}: {result.get('description')}")
+        return result.get("result")
+
+    async def _bot_poll(self) -> None:
+        """Long-poll Bot API callback queries (button taps)."""
+        offset = 0
+        while not self._stopping:
+            try:
+                updates = await self._bot_api("getUpdates", {
+                    "offset": offset, "timeout": 25,
+                    "allowed_updates": ["callback_query"]})
+            except Exception as exc:
+                log.warning("Bot API poll failed: %s", exc)
+                await asyncio.sleep(5)
+                continue
+            for update in updates or []:
+                offset = update["update_id"] + 1
+                query = update.get("callback_query") or {}
+                await self._on_bot_callback(query)
+
+    async def _on_bot_callback(self, query: dict) -> None:
+        sender = (query.get("from") or {}).get("id")
+        data = query.get("data") or ""
+        try:
+            _prefix, action, target = data.split(":", 2)
+        except ValueError:
+            return
+        if self.owner_id is not None and sender != self.owner_id:
+            await self._bot_api("answerCallbackQuery", {
+                "callback_query_id": query["id"],
+                "text": "Only the owner can control downloads.",
+                "show_alert": True})
+            return
+        await self._bot_api("answerCallbackQuery", {
+            "callback_query_id": query["id"],
+            "text": f"{action.capitalize()}…"})
+        if target == "all":
+            ids = list(self.active) + [item[3] for item in self.queue]
+            for job_id in ids:
+                await self._control_one(None, action, job_id, quiet=True)
+        else:
+            await self._control_one(None, action, int(target), quiet=True)
+
+    # -- Telegram messaging with flood-wait handling --------------------
+    async def reply(self, event: Any, text: str, retries: int = 5) -> Any:
+        from telethon.errors import FloodWaitError
+
+        for attempt in range(retries):
+            try:
+                if self.bot_token:
+                    try:
+                        sent = await self._bot_api("sendMessage", {
+                            "chat_id": self.channel_ids[0],
+                            "text": text.replace("**", "*"),
+                            "parse_mode": "Markdown",
+                            "reply_to_message_id": getattr(event, "id", None),
+                            "reply_markup": self._buttons_for(text),
+                        })
+                        return _BotApiMessage(
+                            self, self.channel_ids[0], sent["message_id"])
+                    except Exception as exc:
+                        log.warning("Bot companion cannot post (%s); "
+                                    "is it added as channel admin? "
+                                    "Falling back to text card.", exc)
+                if event is None:
+                    return await self.tg.send_message(
+                        self.channel_ids[0], text, parse_mode="md"
+                    )
+                return await event.reply(text, parse_mode="md")
+            except FloodWaitError as exc:
+                if attempt < retries - 1:
+                    await asyncio.sleep(exc.seconds + 1)
+                else:
+                    log.warning("reply() gave up after %s FloodWait retries", retries)
+                    return None
+            except Exception as exc:
+                log.debug("reply() failed: %s", exc)
+                return None
+        return None
+
+    def _delete_later(self, msg: Any, delay: float = 10.0) -> None:
+        """Auto-delete transient error/failed cards; only active stays."""
+        if msg is None:
+            return
+        async def _delete():
+            await asyncio.sleep(delay)
+            try:
+                if isinstance(msg, _BotApiMessage):
+                    await self._bot_api("deleteMessage", {
+                        "chat_id": msg.chat_id, "message_id": msg.id})
+                else:
+                    await msg.delete()
+            except Exception as exc:
+                log.debug("auto-delete failed: %s", exc)
+        asyncio.create_task(_delete())
+
+    async def edit(self, msg: Any, text: str, force: bool = False,
+                   retries: int = 5) -> None:
+        from telethon.errors import FloodWaitError, MessageNotModifiedError
+
+        if msg is None:
+            return
+        now = time.time()
+        if not force and now - self._last_edit.get(msg.id, 0) < self.settings.ui_secs:
+            return
+        for attempt in range(retries):
+            try:
+                await msg.edit(text, parse_mode="md",
+                               buttons=self._buttons_for(text))
+                self._last_edit[msg.id] = time.time()
+                return
+            except MessageNotModifiedError:
+                return
+            except FloodWaitError as exc:
+                if force and attempt < retries - 1:
+                    await asyncio.sleep(exc.seconds + 1)
+                else:
+                    return
+            except Exception as exc:
+                log.warning("edit() failed: %s", exc)
+                return
+
+    # -- queue -----------------------------------------------------------
+    def enqueue(self, event: Any, dest: Path, meta: dict, priority: bool) -> bool:
+        job_id = self.store.enqueue(meta, str(dest))
+        if job_id is None:
+            return False
+        item = (event, str(dest), meta, job_id)
+        if priority:
+            self.queue.appendleft(item)
+        else:
+            self.queue.append(item)
+        self._queue_event.set()
+        return True
+
+    async def _worker(self, worker_no: int) -> None:
+        while not self._stopping:
+            if not self.queue:
+                self._queue_event.clear()
+                try:
+                    await asyncio.wait_for(self._queue_event.wait(), timeout=1.0)
+                except TimeoutError:
+                    continue
+            if self._stopping or not self.queue:
+                continue
+            event, dest, meta, job_id = self.queue.popleft()
+            if event is None and meta.get("chat_id") and meta.get("msg_id"):
+                try:
+                    event = await self.tg.get_messages(
+                        meta["chat_id"], ids=meta["msg_id"]
+                    )
+                except Exception as exc:
+                    log.warning("Job #%s: message recovery failed: %s", job_id, exc)
+            task = asyncio.create_task(self._run(event, dest, meta, job_id))
+            self.active[job_id] = {"task": task, "cancelled": False,
+                                   "db_id": job_id,
+                                   "paused": bool(meta.get("paused"))}
+            try:
+                await task
+            except asyncio.CancelledError:
+                if self._stopping:
+                    raise
+            finally:
+                self.active.pop(job_id, None)
+
+    async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
+        downloader = DOWNLOADERS.get(meta.get("type", ""))
+        if downloader is None:
+            log.error("Job #%s has unknown type %r; marking failed",
+                      job_id, meta.get("type"))
+            self.store.set_state(job_id, "failed")
+            return
+        ctx = JobContext(
+            job_id=job_id, event=event, dest=dest, meta=meta,
+            settings=self.settings, store=self.store, aria=self.aria,
+            tg=self.tg, active=self.active, reply=self.reply, edit=self.edit,
+            env=self.env,
+        )
+        for attempt in range(1, self.settings.max_retries + 1):
+            try:
+                check_disk(dest, self.settings.min_free_gb)
+                self.store.set_state(job_id, "running", meta)
+                await downloader(ctx)
+                return
+            except asyncio.CancelledError:
+                if self._stopping:
+                    # Leave it recoverable: restart re-queues pending jobs.
+                    self.store.set_state(job_id, "pending")
+                else:
+                    self.store.set_state(job_id, "cancelled")
+                raise
+            except Exception as exc:
+                log.warning("Job #%s attempt %s/%s: %s",
+                            job_id, attempt, self.settings.max_retries, exc)
+                if attempt < self.settings.max_retries:
+                    err_msg = await self.reply(
+                        event,
+                        f"⚠️ **Job `#{job_id}` error** "
+                        f"(attempt {attempt}/{self.settings.max_retries})\n"
+                        f"`{md_escape(exc)}`\nRetrying in 15s...",
+                    )
+                    self._delete_later(err_msg, 10)
+                    await asyncio.sleep(15)
+                else:
+                    self.store.set_state(job_id, "failed")
+                    fail_msg = await self.reply(event, card("❌", "Failed", job_id, [
+                        f"⚠️ `{md_escape(exc)}`",
+                        f"After {self.settings.max_retries} attempts.",
+                    ]))
+                    self._delete_later(fail_msg, 10)
+
+    # -- command handling --------------------------------------------------
+    async def handle(self, event: Any) -> None:
+        if event.chat_id not in self.channel_ids:
+            return
+        parsed = parse_message(event.text or "", has_document=bool(event.document))
+
+        if parsed.kind == "help":
+            await self.reply(event, HELP_TEXT)
+            return
+        if parsed.kind == "menu":
+            await self.reply(event, self._menu_text())
+            return
+        if parsed.kind == "status":
+            await self.reply(event, self._status_text())
+            return
+        if parsed.kind == "control":
+            await self._control(event, parsed.action or "cancel",
+                                  parsed.target or "latest")
+            return
+        if parsed.kind == "set_folder":
+            self.current_folder = self.settings.folder_path(parsed.folder or "movies")
+            await self.reply(
+                event,
+                f"📂 **Global folder →** `{self.current_folder.name}`\n"
+                f"`{self.current_folder}`",
+            )
+            return
+        if parsed.kind != "download":
+            return
+
+        dest = (self.settings.folder_path(parsed.folder)
+                if parsed.folder else self.current_folder)
+        dest.mkdir(parents=True, exist_ok=True)
+        prefix = "🚀 **Priority**" if parsed.priority else "📥 **Queued**"
+
+        if event.document:
+            raw_name = next(
+                (getattr(a, "file_name", None) for a in event.document.attributes
+                 if hasattr(a, "file_name")), "",
+            ) or ""
+            kind = "torrent" if raw_name.lower().endswith(".torrent") else "file"
+            meta = {"type": kind, "chat_id": event.chat_id, "msg_id": event.id}
+            queued = self.enqueue(event, dest, meta, parsed.priority)
+            dup = await self.reply(event, f"{prefix} → `{dest.name}`" if queued
+                                   else "⚠️ Already in queue.")
+            if not queued:
+                self._delete_later(dup, 10)
+            return
+
+        kind = classify_url(parsed.url or "")
+        if not kind or not parsed.url:
+            return
+        meta = {"type": kind, "url": parsed.url,
+                "chat_id": event.chat_id, "msg_id": event.id}
+        icon = {"magnet": "🧲", "gdrive": "☁️", "http": "🌐"}[kind]
+        queued = self.enqueue(event, dest, meta, parsed.priority)
+        dup = await self.reply(event, f"{icon} {prefix} → `{dest.name}`" if queued
+                               else "⚠️ Already in queue.")
+        if not queued:
+            self._delete_later(dup, 10)
+
+    async def _on_callback(self, event: Any) -> None:
+        """Inline-button taps from the BotFather companion (owner only)."""
+        try:
+            data = (event.data or b"").decode()
+            _prefix, action, target = data.split(":", 2)
+        except (ValueError, UnicodeDecodeError):
+            await event.answer("Unknown button.", alert=True)
+            return
+        if self.owner_id is not None and event.sender_id != self.owner_id:
+            await event.answer("Only the owner can control downloads.",
+                               alert=True)
+            return
+        await event.answer(f"{action.capitalize()}…")
+        if target == "all":
+            ids = list(self.active) + [item[3] for item in self.queue]
+            for job_id in ids:
+                await self._control_one(event, action, job_id, quiet=True)
+            return
+        await self._control_one(event, action, int(target), quiet=True)
+
+    def _menu_text(self) -> str:
+        lines = [
+            "🎛 **Pulse Menu**",
+            "`──────────────────────────────`",
+            f"🟢 Active `{len(self.active)}` · 🟡 Queued `{len(self.queue)}`"
+            f" · 📂 Folder `{self.current_folder.name}`",
+            "",
+            "**Controls** — no job ID needed:",
+            "⏸ `pause` · ▶️ `resume` · ❌ `cancel`  _(latest job)_",
+            "↩️ Reply `pause`/`resume`/`cancel` to a progress card",
+            "🌐 `pause all` · `resume all` · `cancel all`",
+            "",
+            "**Folders:** `/movies` `/series` `/anime` `/4k` `/songs`",
+            "**Priority:** `/p <link>` · **Dashboard:** `status`",
+            "",
+            "Send a magnet, torrent, Drive/HTTP link or file to download.",
+        ]
+        return "\n".join(lines)
+
+    async def _replied_job_id(self, event: Any) -> int | None:
+        """Job id from the progress card this message replies to, if any."""
+        import re
+        try:
+            replied = await event.get_reply_message()
+        except Exception:
+            return None
+        if replied and replied.text:
+            match = re.search(r"#(\d+)", replied.text)
+            if match:
+                return int(match.group(1))
+        return None
+
+    async def _control(self, event: Any, action: str, target: str) -> None:
+        # Replying to a progress card targets that card's job.
+        if target == "latest":
+            replied_id = await self._replied_job_id(event)
+            if replied_id is not None:
+                target = str(replied_id)
+        if target == "all":
+            ids = list(self.active) + [item[3] for item in self.queue]
+            if not ids:
+                await self.reply(event, "⚠️ Nothing active or queued.")
+                return
+            for job_id in ids:
+                await self._control_one(event, action, job_id, quiet=True)
+            await self.reply(event, f"{action.capitalize()} applied to "
+                                    f"{len(ids)} job(s).")
+            return
+        if target == "latest":
+            if self.active:
+                job_id = list(self.active)[-1]
+            elif self.queue:
+                job_id = self.queue[-1][3]
+            else:
+                await self.reply(event, "⚠️ Nothing active or queued.")
+                return
+        else:
+            job_id = int(target)
+        await self._control_one(event, action, job_id)
+
+    async def _control_one(self, event: Any, action: str, job_id: int,
+                           quiet: bool = False) -> None:
+        if action == "cancel":
+            await self._cancel(event, job_id, quiet=quiet)
+            return
+        info = self.active.get(job_id)
+        if info is None:
+            if not quiet:
+                await self.reply(event, f"⚠️ Job `#{job_id}` is not active "
+                                        "(queued jobs start automatically).")
+            return
+        info["paused"] = action == "pause"
+        # Persist so a bot restart keeps the job paused.
+        try:
+            job = self.store.get(job_id)
+            if job:
+                meta = dict(job["meta"]); meta["paused"] = info["paused"]
+                self.store.set_state(job_id, job["state"], meta)
+        except Exception as exc:
+            log.warning("Could not persist pause state: %s", exc)
+        gid = info.get("gid")
+        if gid:
+            try:
+                if action == "pause":
+                    self.aria.pause(gid)
+                else:
+                    self.aria.resume(gid)
+            except Exception as exc:
+                log.warning("%s job #%s via aria2 failed: %s", action, job_id, exc)
+        process = info.get("process")
+        if process is not None and process.returncode is None:
+            import signal as _signal
+            try:
+                process.send_signal(_signal.SIGSTOP if action == "pause"
+                                    else _signal.SIGCONT)
+            except (ProcessLookupError, OSError):
+                pass
+        if not quiet:
+            icon = "⏸" if action == "pause" else "▶️"
+            await self.reply(event, f"{icon} **Job `#{job_id}` "
+                                    f"{'paused' if action == 'pause' else 'resumed'}.**")
+
+    async def _cancel(self, event: Any, target: int, quiet: bool = False) -> None:
+        info = self.active.get(target)
+        if info is not None:
+            info["cancelled"] = True
+            info["paused"] = False
+            if info.get("gid"):
+                self.aria.remove(info["gid"])
+            process = info.get("process")
+            if process is not None:
+                try:
+                    process.terminate()
+                    await asyncio.sleep(0.5)
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            info["task"].cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(info["task"]), timeout=3.0)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
+            self.store.set_state(target, "cancelled")
+            if not quiet:
+                await self.reply(event, f"❌ **Job `#{target}` cancelled.**")
+            return
+        for item in list(self.queue):
+            if item[3] == target:
+                self.queue.remove(item)
+                self.store.set_state(target, "cancelled")
+                if not quiet:
+                    await self.reply(event, f"❌ **Job `#{target}` removed from queue.**")
+                return
+        if not quiet:
+            await self.reply(
+                event, f"⚠️ Job `{target}` not found.\nUse `menu` or `status`."
+            )
+
+    def _status_text(self) -> str:
+        try:
+            downloads = [d for d in self.aria.get_all() if d.is_active]
+        except Exception as exc:
+            log.debug("status: aria2 unavailable: %s", exc)
+            downloads = []
+        lines = [
+            "📊 **JellyfinBot — Dashboard**",
+            "`──────────────────────────────`",
+            f"🟢 **Workers** `{len(self.active)} / {self.settings.max_workers}` active",
+            f"🟡 **Queue** `{len(self.queue)}` waiting",
+            f"✅ **Done** `{self.store.done_count()}` total completed",
+            f"📂 **Folder** `{self.current_folder.name}`",
+        ]
+        warnings = _performance_warnings()
+        if warnings:
+            lines += ["", "⚠️ **PERFORMANCE WARNINGS** ⚠️"]
+            lines += [f"• `{w}`" for w in warnings]
+            lines.append("Fix: `pip install cryptg uvloop`")
+        if self.active:
+            lines += ["", "`──────────────────────────────`",
+                      "🟢 **Active jobs** _(cancel with this id)_:"]
+            lines += [f"  • `#{job_id}`" for job_id in list(self.active)]
+        if downloads:
+            lines += ["", "`──────────────────────────────`",
+                      "📥 **aria2c Active Downloads:**"]
+            for d in downloads:
+                if d.total_length:
+                    pct = d.completed_length / d.total_length * 100
+                    remaining = (d.total_length - d.completed_length) / (d.download_speed + 0.001)
+                    peers = getattr(d, "connections", 0) or 0
+                    lines += [
+                        f"\n  📄 `{md_escape(d.name)}`",
+                        f"  `{bar(pct)}`",
+                        f"  **{pct:.1f}%** · `{human_size(d.completed_length)}`"
+                        f" / `{human_size(d.total_length)}`",
+                        f"  ⚡ `{human_size(d.download_speed)}/s`  ⏱ `{eta_str(remaining)}`"
+                        + (f"  🟢 `{peers}p`" if peers else ""),
+                    ]
+                else:
+                    lines.append(f"\n  📄 `{md_escape(d.name)}` — ⏳ resolving...")
+        if self.queue:
+            lines += ["", "`──────────────────────────────`",
+                      "🟡 **Queued** _(use DB id shown here to cancel)_:"]
+            for _event, _dest, meta, job_id in list(self.queue):
+                label = meta.get("url", meta.get("type", "?"))
+                lines.append(f"  • `#{job_id}` — `{md_escape(str(label)[:50])}`")
+        return "\n".join(lines)
+
+    # -- lifecycle ---------------------------------------------------------
+    async def run(self) -> None:
+        from telethon import events
+
+        recovered = self.store.recover_running()
+        if recovered:
+            log.info("Reset %s interrupted job(s) to pending", recovered)
+        # Client must be connected before workers recover Telegram messages.
+        await self.tg.start(phone=self.phone)
+        me = await self.tg.get_me()
+        self.owner_id = getattr(me, "id", None)
+        if self.bot_token:
+            try:
+                me_bot = await self._bot_api("getMe", {})
+                asyncio.create_task(self._bot_poll())
+                log.info("BotFather companion @%s running; inline buttons on",
+                         me_bot.get("username"))
+            except Exception as exc:
+                log.warning("BotFather companion failed (%s); "
+                            "falling back to text controls", exc)
+                self.bot_token = ""
+        log.info("Bot running; listening on %s chat(s)", len(self.channel_ids))
+
+        pending = self.store.pending()
+        for job in pending:
+            if job["type"] in DOWNLOADERS:
+                self.queue.append((None, job["dest"], job["meta"], job["id"]))
+            else:
+                log.warning("Skipping pending job #%s of unknown type %r",
+                            job["id"], job["type"])
+        if pending:
+            log.info("Recovered %s interrupted job(s)", len(pending))
+            self._queue_event.set()
+
+        self.tg.add_event_handler(
+            self.handle, events.NewMessage(chats=self.channel_ids)
+        )
+        workers = [
+            asyncio.create_task(self._worker(i))
+            for i in range(self.settings.max_workers)
+        ]
+        try:
+            await self.tg.run_until_disconnected()
+        finally:
+            self._stopping = True
+            self._queue_event.set()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            self.store.close()
+
+    def request_stop(self) -> None:
+        self._stopping = True
+        asyncio.ensure_future(self.tg.disconnect())
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    try:
+        import uvloop
+
+        uvloop.install()
+    except ImportError:
+        log.warning("uvloop not installed; using the default event loop")
+
+    settings = Settings()
+    settings.ensure_dirs()
+    ensure_aria2_daemon(settings, settings.env_values().get("ARIA2_SECRET", ""))
+    service = BotService(settings)
+
+    async def _amain() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, service.request_stop)
+            except NotImplementedError:
+                pass
+        await service.run()
+
+    try:
+        asyncio.run(_amain())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
