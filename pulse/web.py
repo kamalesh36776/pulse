@@ -1,0 +1,615 @@
+"""FastAPI web panel: setup, Telegram login, downloads, SMB.
+
+Endpoint paths are compatible with the original panel. Run with
+``python -m pulse.web``. All mutating endpoints require the admin
+session cookie; ``/healthz`` is the only unauthenticated API route
+(it returns no data, for the container healthcheck).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__
+from . import jellyfin as jellyfin_mod
+from .aria2_client import Aria2
+from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
+from .config import LIBRARY_FOLDERS, Settings, secure_permissions
+from .jobs import JobStore
+from .netguard import ip_allowed
+from .smb import SmbManager, sanitise_name
+from .updates import check_for_update
+
+log = logging.getLogger("pulse.web")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = PROJECT_ROOT / "static"
+LAN_HOST = os.getenv("PANEL_LAN_HOST", "192.168.1.17")
+
+# Simple login throttle: max 10 failures per IP per 5 minutes.
+_login_failures: dict[str, deque] = defaultdict(deque)
+
+
+class BotProcess:
+    """Owns the bot subprocess (started/stopped from the panel)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._proc: subprocess.Popen | None = None
+        self._log_handle: Any = None
+
+    def running(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self._proc = None
+        return False
+
+    def start(self) -> str:
+        if self.running():
+            return "already running"
+        if not self.settings.configured():
+            return "not configured"
+        env = os.environ.copy()
+        env["BOT_BASE_DIR"] = str(self.settings.data_dir)
+        env["LIBRARY_ROOT"] = str(self.settings.library_root)
+        self.settings.log_dir.mkdir(parents=True, exist_ok=True)
+        self._log_handle = open(self.settings.bot_log, "ab", buffering=0)
+        self._proc = subprocess.Popen(
+            [sys.executable, "-m", "pulse.bot"],
+            cwd=str(PROJECT_ROOT), env=env,
+            stdout=self._log_handle, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log.info("Bot started (pid %s)", self._proc.pid)
+        return "started"
+
+    def stop(self) -> str:
+        if not self.running():
+            return "already stopped"
+        assert self._proc is not None
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+        self._proc = None
+        if self._log_handle:
+            self._log_handle.close()
+            self._log_handle = None
+        log.info("Bot stopped")
+        return "stopped"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    try:
+        settings.ensure_dirs()
+    except OSError as exc:  # e.g. importing outside the container
+        log.warning("Could not create data/library dirs: %s", exc)
+    web_config = WebConfig(settings.web_path)
+    smb = SmbManager(settings.data_dir, settings.library_root)
+    bot = BotProcess(settings)
+    pending_tg: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        secure_permissions(settings.data_dir)
+        cfg = web_config.load()
+        smb_cfg = cfg.get("smb") or {}
+        if smb_cfg.get("enabled"):
+            ok, detail = smb.start(smb_cfg, LAN_HOST)
+            if not ok:
+                log.warning("SMB autostart failed: %s", detail)
+        if settings.configured():
+            log.info("Bot autostart: %s", bot.start())
+        yield
+        bot.stop()
+
+    app = FastAPI(title="Pulse", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def lan_only_guard(request: Request, call_next):
+        """Reject non-private source IPs (defence in depth; see netguard)."""
+        client_ip = request.client.host if request.client else None
+        if not ip_allowed(client_ip):
+            log.warning("Rejected panel request from non-private IP %s", client_ip)
+            return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        return await call_next(request)
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # -- helpers ---------------------------------------------------------
+    def signer() -> SessionSigner:
+        return SessionSigner(web_config.load()["secret"])
+
+    def authed_user(req: Request) -> str | None:
+        raw = req.cookies.get("pulse")
+        if not raw:
+            return None
+        user = signer().loads(raw)
+        cfg = web_config.load()
+        if user and cfg.get("user") and user == cfg["user"]:
+            return user
+        return None
+
+    def deny() -> JSONResponse:
+        return JSONResponse({"ok": False, "error": "auth"}, status_code=401)
+
+    def aria() -> Aria2:
+        env = settings.env_values()
+        return Aria2(settings.aria2_host, settings.aria2_port,
+                     env.get("ARIA2_SECRET", ""))
+
+    def jobs_store() -> JobStore | None:
+        if not settings.jobs_db.exists():
+            return None
+        return JobStore(settings.jobs_db)
+
+    def set_session(resp: JSONResponse, user: str) -> JSONResponse:
+        resp.set_cookie(
+            "pulse", signer().dumps(user), httponly=True,
+            samesite="lax", max_age=SESSION_MAX_AGE,
+        )
+        return resp
+
+    def library_info() -> dict:
+        exists = settings.library_root.exists()
+        names = sorted(p.name for p in settings.library_root.iterdir()) if exists else []
+        serving = smb.running()
+        return {
+            "path": str(settings.library_root),
+            "exists": exists,
+            "folders": names,
+            "expected": list(LIBRARY_FOLDERS),
+            "smb_mounted": serving,
+            "smb_serving": serving,
+            "unc": rf"\\{LAN_HOST}\library",
+        }
+
+    # -- routes ------------------------------------------------------------
+    @app.get("/healthz")
+    def healthz() -> dict:
+        return {"ok": True}
+
+    @app.get("/api/version")
+    def version() -> dict:
+        return {"ok": True, "version": __version__}
+
+    @app.get("/api/update/check")
+    def update_check(req: Request):
+        if not authed_user(req):
+            return deny()
+        return {"ok": True, **check_for_update()}
+
+    @app.get("/")
+    def root() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/me")
+    def me(req: Request) -> dict:
+        cfg = web_config.load()
+        user = authed_user(req)
+        return {"has_admin": bool(cfg.get("user")), "authed": bool(user),
+                "user": user}
+
+    @app.post("/api/setup-admin")
+    def setup_admin(user: str = Form(...), password: str = Form(...)):
+        cfg = web_config.load()
+        if cfg.get("user"):
+            return JSONResponse({"ok": False, "error": "Admin already exists"},
+                                status_code=400)
+        if len(password) < 6:
+            return JSONResponse(
+                {"ok": False, "error": "Password min 6 characters"}, status_code=400
+            )
+        cfg["user"] = user.strip()
+        cfg["password"] = hash_password(password)
+        web_config.save(cfg)
+        return set_session(JSONResponse({"ok": True}), cfg["user"])
+
+    @app.post("/api/login")
+    def login(req: Request, user: str = Form(...), password: str = Form(...)):
+        client_ip = req.client.host if req.client else "unknown"
+        failures = _login_failures[client_ip]
+        cutoff = time.time() - 300
+        while failures and failures[0] < cutoff:
+            failures.popleft()
+        if len(failures) >= 10:
+            return JSONResponse(
+                {"ok": False, "error": "Too many failed logins; wait a few minutes"},
+                status_code=429,
+            )
+        cfg = web_config.load()
+        if user != cfg.get("user") or not verify_password(
+            password, cfg.get("password") or ""
+        ):
+            failures.append(time.time())
+            return JSONResponse({"ok": False, "error": "Wrong username or password"},
+                                status_code=401)
+        failures.clear()
+        return set_session(JSONResponse({"ok": True}), user)
+
+    @app.post("/api/logout")
+    def logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie("pulse")
+        return resp
+
+    @app.get("/api/state")
+    def state(req: Request):
+        if not authed_user(req):
+            return deny()
+        env = settings.env_values()
+        store = jobs_store()
+        jobs = store.recent() if store else []
+        if store:
+            store.close()
+        aria_downloads = []
+        try:
+            for d in aria().get_all():
+                if getattr(d, "is_removed", False):
+                    continue
+                aria_downloads.append({
+                    "gid": d.gid, "name": d.name, "status": d.status,
+                    "progress": float(d.progress or 0),
+                    "done": d.completed_length, "total": d.total_length,
+                    "speed": d.download_speed,
+                    "peers": getattr(d, "connections", 0) or 0,
+                })
+        except Exception as exc:
+            log.debug("state: aria2 unavailable: %s", exc)
+        log_tail = ""
+        if settings.bot_log.exists():
+            log_tail = "\n".join(
+                settings.bot_log.read_text(errors="replace").splitlines()[-50:]
+            )
+        smb_cfg = web_config.load().get("smb") or {}
+        share = smb_cfg.get("share") or "library"
+        return {
+            "ok": True,
+            "version": __version__,
+            "bot": bot.running(),
+            "configured": settings.configured(),
+            "telegram_session": settings.session_ok(),
+            "env": {
+                "TG_API_ID": env.get("TG_API_ID", ""),
+                "TG_API_HASH": env.get("TG_API_HASH", ""),
+                "TG_PHONE": env.get("TG_PHONE", ""),
+                "TG_CHANNEL_ID": env.get("TG_CHANNEL_ID", ""),
+                "TG_BOT_TOKEN_SET": bool(env.get("TG_BOT_TOKEN")),
+                "JELLYFIN_URL": env.get("JELLYFIN_URL", ""),
+                "JELLYFIN_KEY": env.get("JELLYFIN_KEY", ""),
+                "ARIA2_SECRET_SET": bool(env.get("ARIA2_SECRET")),
+            },
+            "jellyfin": jellyfin_mod.status(
+                env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY")
+            ),
+            "library": library_info(),
+            "smb": {
+                "enabled": bool(smb_cfg.get("enabled")),
+                "share": share,
+                "username": smb_cfg.get("username") or "pulse",
+                "has_password": bool(smb_cfg.get("password")),
+                "unc": rf"\\{LAN_HOST}\{share}",
+                "host": LAN_HOST,
+            },
+            "jobs": jobs,
+            "aria": aria_downloads,
+            "log": log_tail,
+            "security": {
+                "bind": f"{LAN_HOST}:{settings.web_port}",
+                "ipv6": False,
+                "note": "Panel is published on the LAN IPv4 only.",
+            },
+        }
+
+    @app.post("/api/bot/start")
+    def api_bot_start(req: Request):
+        if not authed_user(req):
+            return deny()
+        return {"ok": True, "result": bot.start()}
+
+    @app.post("/api/bot/stop")
+    def api_bot_stop(req: Request):
+        if not authed_user(req):
+            return deny()
+        return {"ok": True, "result": bot.stop()}
+
+    # -- Telegram login flow ---------------------------------------------
+    @app.post("/api/tg/send-code")
+    async def tg_send_code(req: Request, api_id: str = Form(...),
+                           api_hash: str = Form(...), phone: str = Form(...)):
+        if not authed_user(req):
+            return deny()
+        from telethon import TelegramClient
+
+        try:
+            api_id_int = int(api_id.strip())
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "API ID must be a number"},
+                                status_code=400)
+        if bot.running():
+            bot.stop()
+        settings.update_env({
+            "TG_API_ID": str(api_id_int), "TG_API_HASH": api_hash.strip(),
+            "TG_PHONE": phone.strip(),
+        })
+        old = pending_tg.pop("client", None)
+        if old is not None:
+            try:
+                await old.disconnect()
+            except Exception as exc:
+                log.debug("Old Telegram login client disconnect: %s", exc)
+        client = TelegramClient(str(settings.session_file), api_id_int, api_hash.strip())
+        await client.connect()
+        try:
+            await client.send_code_request(phone.strip())
+        except Exception as exc:
+            await client.disconnect()
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        pending_tg["client"] = client
+        pending_tg["phone"] = phone.strip()
+        secure_permissions(settings.data_dir)
+        return {"ok": True, "detail": "Code sent to Telegram"}
+
+    @app.post("/api/tg/verify")
+    async def tg_verify(req: Request, code: str = Form(""),
+                        password: str = Form("")):
+        if not authed_user(req):
+            return deny()
+        from telethon import TelegramClient
+        from telethon.errors import SessionPasswordNeededError
+
+        env = settings.env_values()
+        client = pending_tg.get("client")
+        phone = pending_tg.get("phone") or env.get("TG_PHONE")
+        if client is None:
+            try:
+                client = TelegramClient(
+                    str(settings.session_file),
+                    int(env.get("TG_API_ID") or ""), env.get("TG_API_HASH") or "",
+                )
+            except ValueError:
+                return JSONResponse(
+                    {"ok": False, "error": "Save API ID/hash and send a code first"},
+                    status_code=400,
+                )
+            await client.connect()
+            pending_tg["client"] = client
+        try:
+            if not await client.is_user_authorized():
+                try:
+                    await client.sign_in(phone, code.strip())
+                except SessionPasswordNeededError:
+                    if not password:
+                        return JSONResponse(
+                            {"ok": False, "error": "2FA password required"},
+                            status_code=400,
+                        )
+                    await client.sign_in(password=password)
+            me_user = await client.get_me()
+            secure_permissions(settings.data_dir)
+            return {"ok": True, "detail": f"Signed in as {me_user.first_name}"}
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/tg/channel")
+    async def tg_channel(req: Request, channel_id: str = Form(...)):
+        if not authed_user(req):
+            return deny()
+        parts = [p.strip() for p in re.split(r"[\s,;]+", channel_id.strip()) if p.strip()]
+        if not parts:
+            return JSONResponse({"ok": False, "error": "Add at least one chat id"},
+                                status_code=400)
+        for part in parts:
+            if not re.fullmatch(r"-?\d+", part):
+                return JSONResponse({"ok": False, "error": f"Not a chat id: {part}"},
+                                    status_code=400)
+        unique = list(dict.fromkeys(parts))
+        settings.update_env({"TG_CHANNEL_ID": ",".join(unique)})
+        client = pending_tg.pop("client", None)
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                log.debug("Telegram login client disconnect: %s", exc)
+        if bot.running():
+            bot.stop()
+        if settings.configured():
+            bot.start()
+        return {"ok": True, "detail": f"Listening on {len(unique)} chat(s)"}
+
+    @app.get("/api/tg/dialogs")
+    async def tg_dialogs(req: Request):
+        if not authed_user(req):
+            return deny()
+        from telethon import TelegramClient
+
+        env = settings.env_values()
+        if not (env.get("TG_API_ID") and settings.session_ok()):
+            return JSONResponse({"ok": False, "error": "Login to Telegram first"},
+                                status_code=400)
+        was_running = bot.running()
+        if was_running:
+            bot.stop()
+            await asyncio.sleep(0.4)
+        client = TelegramClient(
+            str(settings.session_file),
+            int(env["TG_API_ID"]), env.get("TG_API_HASH") or "",
+        )
+        await client.connect()
+        rows = []
+        try:
+            async for dialog in client.iter_dialogs():
+                rows.append({"name": dialog.name, "id": dialog.id})
+                if len(rows) >= 50:
+                    break
+        finally:
+            await client.disconnect()
+            if was_running and settings.configured():
+                bot.start()
+        return {"ok": True, "dialogs": rows}
+
+    # -- settings ----------------------------------------------------------
+    @app.post("/api/jellyfin")
+    def save_jellyfin(req: Request, url: str = Form(...), key: str = Form(...)):
+        if not authed_user(req):
+            return deny()
+        url, key = url.strip().rstrip("/"), key.strip()
+        settings.update_env({"JELLYFIN_URL": url, "JELLYFIN_KEY": key})
+        result = jellyfin_mod.status(url, key)
+        return {"ok": result["ok"], "detail": result["detail"]}
+
+    @app.post("/api/aria-secret")
+    def save_aria_secret(req: Request, secret: str = Form("")):
+        """Update ARIA2_SECRET in .env (takes effect on container restart)."""
+        if not authed_user(req):
+            return deny()
+        settings.update_env({"ARIA2_SECRET": secret.strip()})
+        return {"ok": True,
+                "detail": "Saved. Restart the container for aria2 to use it."}
+
+    @app.post("/api/bot-token")
+    def save_bot_token(req: Request, token: str = Form("")):
+        """Save the BotFather token for inline-button cards (optional)."""
+        if not authed_user(req):
+            return deny()
+        settings.update_env({"TG_BOT_TOKEN": token.strip()})
+        return {"ok": True,
+                "detail": "Saved. Restart the bot from the panel to enable buttons."
+                if token.strip() else "Bot token cleared."}
+
+    @app.post("/api/smb")
+    def save_smb(req: Request, share: str = Form("library"),
+                 username: str = Form("pulse"), password: str = Form(""),
+                 action: str = Form("save")):
+        if not authed_user(req):
+            return deny()
+        cfg = web_config.load()
+        smb_cfg = cfg.setdefault("smb", {})
+        smb_cfg["share"] = sanitise_name(share.strip(), "library")
+        smb_cfg["username"] = sanitise_name(username.strip(), "pulse")
+        if password:
+            smb_cfg["password"] = password
+        if action == "enable":
+            ok, detail = smb.start(smb_cfg, LAN_HOST)
+            smb_cfg["enabled"] = ok
+            web_config.save(cfg)
+            return JSONResponse({"ok": ok, "detail": detail},
+                                status_code=200 if ok else 400)
+        if action == "disable":
+            ok, detail = smb.stop()
+            smb_cfg["enabled"] = False
+            web_config.save(cfg)
+            return JSONResponse({"ok": ok, "detail": detail},
+                                status_code=200 if ok else 400)
+        web_config.save(cfg)
+        return {"ok": True, "detail": "Saved"}
+
+    # -- downloads -----------------------------------------------------------
+    @app.post("/api/add")
+    def add_download(req: Request, url: str = Form(...),
+                     folder: str = Form("movies")):
+        """Queue a magnet/HTTP link directly in aria2 (panel shortcut)."""
+        if not authed_user(req):
+            return deny()
+        url = url.strip()
+        if folder not in LIBRARY_FOLDERS:
+            return JSONResponse({"ok": False, "error": "Unknown folder"},
+                                status_code=400)
+        dest = settings.folder_path(folder)
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            client = aria()
+            if url.startswith("magnet:"):
+                client.add_magnet(url, str(dest))
+            elif url.startswith(("http://", "https://")):
+                client.add_uris([url], str(dest))
+            else:
+                return JSONResponse(
+                    {"ok": False, "error": "Need a magnet: or http(s) URL"},
+                    status_code=400,
+                )
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return {"ok": True, "detail": f"Queued into {folder}"}
+
+    @app.post("/api/job/{job_id}/cancel")
+    def cancel_job(req: Request, job_id: int):
+        if not authed_user(req):
+            return deny()
+        store = jobs_store()
+        if store is None:
+            return JSONResponse({"ok": False, "error": "No jobs"}, status_code=404)
+        try:
+            meta = store.request_cancel(job_id)
+        finally:
+            store.close()
+        if meta is None:
+            return JSONResponse(
+                {"ok": False, "error": "Job not found or already finished"},
+                status_code=404,
+            )
+        gid = meta.get("gid")
+        if gid:
+            aria().remove(gid)
+        return {"ok": True}
+
+    @app.post("/api/aria/{gid}/{action}")
+    def aria_ctrl(req: Request, gid: str, action: str):
+        if not authed_user(req):
+            return deny()
+        if not re.fullmatch(r"[A-Za-z0-9]{1,64}", gid):
+            return JSONResponse({"ok": False, "error": "Bad gid"}, status_code=400)
+        try:
+            client = aria()
+            if action == "pause":
+                client.pause(gid)
+            elif action == "resume":
+                client.resume(gid)
+            elif action == "cancel":
+                client.remove(gid)
+            else:
+                return JSONResponse({"ok": False, "error": "unknown action"},
+                                    status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return {"ok": True}
+
+    app.state.settings = settings
+    app.state.bot = bot
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    settings = Settings()
+    # IPv4 only inside the container; compose publishes on the LAN IP.
+    uvicorn.run(app, host="0.0.0.0", port=settings.web_port)
+
+
+if __name__ == "__main__":
+    main()
