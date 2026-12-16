@@ -1,0 +1,109 @@
+"""Panel admin auth + ``web.json`` compatibility.
+
+The on-disk format is unchanged from the original panel::
+
+    {"secret": hex, "user": str|null, "password": "salt_hex$scrypt_hex",
+     "smb": {"enabled": bool, "share": str, "username": str, "password": str}}
+
+Passwords use scrypt (n=2**14, r=8, p=1) exactly as before, so an
+existing web.json keeps working. Session cookies are signed with
+itsdangerous; they are now *timed* (14-day max age enforced server-side),
+so upgrading simply asks for one fresh login.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+SESSION_MAX_AGE = 60 * 60 * 24 * 14  # 14 days, as before
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    """Hash a password as ``salt_hex$scrypt_hex`` (original format)."""
+    salt = salt or secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${derived.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    """Constant-time check of a password against the stored hash."""
+    if not stored or "$" not in stored:
+        return False
+    salt_hex, _, hash_hex = stored.partition("$")
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+    candidate = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return hmac.compare_digest(candidate.hex(), hash_hex)
+
+
+def default_web_config() -> dict[str, Any]:
+    return {
+        "secret": secrets.token_hex(32),
+        "user": None,
+        "password": None,
+        "smb": {"enabled": False, "share": "library",
+                "username": "pulse", "password": ""},
+    }
+
+
+class WebConfig:
+    """Load/save web.json, preserving unknown keys from older versions."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> dict[str, Any]:
+        if self.path.exists():
+            try:
+                cfg = json.loads(self.path.read_text())
+                if isinstance(cfg, dict) and cfg.get("secret"):
+                    cfg.setdefault("user", None)
+                    cfg.setdefault("password", None)
+                    cfg.setdefault("smb", default_web_config()["smb"])
+                    return cfg
+                log.warning("web.json missing secret; regenerating defaults")
+            except (json.JSONDecodeError, OSError) as exc:
+                log.warning("Could not read web.json (%s); using defaults", exc)
+        cfg = default_web_config()
+        self.save(cfg)
+        return cfg
+
+    def save(self, cfg: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2))
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+
+class SessionSigner:
+    """Signed, expiring session cookie payloads (itsdangerous)."""
+
+    def __init__(self, secret: str) -> None:
+        from itsdangerous import URLSafeTimedSerializer
+
+        self._serializer = URLSafeTimedSerializer(secret, salt="pulse")
+
+    def dumps(self, user: str) -> str:
+        return self._serializer.dumps({"u": user})
+
+    def loads(self, raw: str) -> str | None:
+        """Return the username for a valid, unexpired cookie, else None."""
+        from itsdangerous import BadSignature, SignatureExpired
+
+        try:
+            data = self._serializer.loads(raw, max_age=SESSION_MAX_AGE)
+        except (BadSignature, SignatureExpired):
+            return None
+        return data.get("u") if isinstance(data, dict) else None
