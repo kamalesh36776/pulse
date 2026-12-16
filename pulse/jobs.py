@@ -1,0 +1,219 @@
+"""SQLite job store — schema-compatible with the original ``jobs.db``.
+
+Original schema (kept exactly, so history carries over)::
+
+    jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,
+         type TEXT, state TEXT, dest TEXT, meta TEXT)  -- meta is JSON
+
+States: pending -> running -> done | failed | cancelled,
+plus ``cancel-requested`` written by the web panel for the bot to observe.
+On startup, ``running`` jobs are reset to ``pending`` and re-queued
+(aria2 GIDs / .part files make them resume rather than restart).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+ACTIVE_STATES = ("pending", "running", "cancel-requested")
+
+
+def job_identity(meta: dict[str, Any]) -> str:
+    """Stable identity so the same magnet/url/file isn't queued twice."""
+    kind = meta.get("type")
+    if kind in ("file", "torrent"):
+        return f"{kind}:{meta.get('chat_id')}:{meta.get('msg_id')}"
+    if kind in ("magnet", "http", "gdrive"):
+        return f"{kind}:{meta.get('url')}"
+    return json.dumps(meta, sort_keys=True)
+
+
+class JobStore:
+    """Thread-safe wrapper around the jobs table."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._path = str(db_path)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(self._path, check_same_thread=False, timeout=30)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.execute("PRAGMA busy_timeout=30000")
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS jobs(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   type TEXT, state TEXT, dest TEXT, meta TEXT)"""
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state)"
+        )
+        self._db.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    # -- recovery ------------------------------------------------------
+    def recover_running(self) -> int:
+        """Reset interrupted ``running`` jobs to ``pending``. Returns count."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE jobs SET state='pending' WHERE state='running'"
+            )
+            self._db.commit()
+            return cur.rowcount
+
+    # -- writes --------------------------------------------------------
+    def enqueue(self, meta: dict[str, Any], dest: str) -> int | None:
+        """Insert a pending job unless an identical active one exists.
+
+        Returns the new job id, or None when it is a duplicate.
+        """
+        ident = job_identity(meta)
+        with self._lock:
+            for row_id, raw_meta in self._db.execute(
+                "SELECT id, meta FROM jobs WHERE state IN ('pending','running','cancel-requested')"
+            ):
+                try:
+                    existing = json.loads(raw_meta) if raw_meta else {}
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(existing, dict) and job_identity(existing) == ident:
+                    log.info("Duplicate job ignored (matches #%s)", row_id)
+                    return None
+            cur = self._db.execute(
+                "INSERT INTO jobs(type,state,dest,meta) VALUES(?,?,?,?)",
+                (meta["type"], "pending", dest, json.dumps(meta, sort_keys=True)),
+            )
+            self._db.commit()
+            return int(cur.lastrowid)
+
+    def set_state(self, job_id: int, state: str, meta: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            if meta is not None:
+                self._db.execute(
+                    "UPDATE jobs SET state=?, meta=? WHERE id=?",
+                    (state, json.dumps(meta), job_id),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE jobs SET state=? WHERE id=?", (state, job_id)
+                )
+            self._db.commit()
+
+    def patch_meta(self, job_id: int, **fields: Any) -> dict[str, Any]:
+        """Merge fields into a job's meta JSON (progress reporting)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT meta FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            meta: dict[str, Any] = {}
+            if row and row[0]:
+                try:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except json.JSONDecodeError:
+                    log.warning("Job #%s has corrupt meta; resetting it", job_id)
+            meta.update(fields)
+            self._db.execute(
+                "UPDATE jobs SET meta=? WHERE id=?", (json.dumps(meta), job_id)
+            )
+            self._db.commit()
+            return meta
+
+    def request_cancel(self, job_id: int) -> dict[str, Any] | None:
+        """Mark an active job cancel-requested. Returns its meta, or None
+        when the job does not exist / is already finished."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT state, meta FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if not row or row[0] not in ACTIVE_STATES:
+                return None
+            self._db.execute(
+                "UPDATE jobs SET state='cancel-requested' WHERE id=?", (job_id,)
+            )
+            self._db.commit()
+        try:
+            meta = json.loads(row[1]) if row[1] else {}
+        except json.JSONDecodeError:
+            meta = {}
+        return meta if isinstance(meta, dict) else {}
+
+    # -- reads ---------------------------------------------------------
+    def get_state(self, job_id: int) -> str | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT state FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def get(self, job_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,type,state,dest,meta FROM jobs WHERE id=?",
+                (job_id,)).fetchone()
+        if not row:
+            return None
+        try:
+            meta = json.loads(row[4]) if row[4] else {}
+        except (TypeError, json.JSONDecodeError):
+            meta = {}
+        return {"id": row[0], "type": row[1], "state": row[2],
+                "dest": row[3], "meta": meta if isinstance(meta, dict) else {}}
+
+    def pending(self) -> list[dict[str, Any]]:
+        """All pending jobs, oldest first, corrupt rows skipped."""
+        with self._lock:
+            raw = list(self._db.execute(
+                "SELECT id,type,dest,meta FROM jobs WHERE state='pending' ORDER BY id"
+            ))
+        jobs = []
+        for job_id, kind, dest, raw_meta in raw:
+            try:
+                meta = json.loads(raw_meta) if raw_meta else {}
+            except (TypeError, json.JSONDecodeError):
+                log.warning("Skipping corrupt job row id=%s", job_id)
+                continue
+            if isinstance(meta, dict):
+                jobs.append({"id": job_id, "type": kind, "dest": dest, "meta": meta})
+        return jobs
+
+    def recent(self, limit: int = 80) -> list[dict[str, Any]]:
+        """Newest jobs first, shaped for the web panel."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id,type,state,dest,meta FROM jobs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for job_id, kind, state, dest, raw_meta in rows:
+            try:
+                meta = json.loads(raw_meta) if raw_meta else {}
+            except json.JSONDecodeError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            out.append({
+                "id": job_id, "type": kind, "state": state, "dest": dest,
+                "name": meta.get("name") or meta.get("url") or kind,
+                "gid": meta.get("gid"),
+                "progress": meta.get("progress", 0),
+                "done_bytes": meta.get("done_bytes", 0),
+                "total_bytes": meta.get("total_bytes", 0),
+                "speed": meta.get("speed", 0),
+            })
+        return out
+
+    def done_count(self) -> int:
+        with self._lock:
+            return int(self._db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE state='done'"
+            ).fetchone()[0])
