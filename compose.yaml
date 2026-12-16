@@ -1,0 +1,83 @@
+services:
+  bot:
+    build: .
+    image: pulse:${PULSE_VERSION:-latest}
+    container_name: tg-jellyfin-bot
+    restart: unless-stopped
+    # Not privileged: Pulse uses the host's existing Samba server,
+    # it does not run its own smbd.
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      BOT_BASE_DIR: /data
+      LIBRARY_ROOT: /library
+      LIB_DEFAULT: /library/movies
+      ARIA2_HOST: localhost
+      ARIA2_PORT: "6800"
+      WEB_PORT: "8787"
+      JELLYFIN_URL: http://192.168.1.38:8096
+      PANEL_LAN_HOST: ${PANEL_BIND_IP:-192.168.1.17}
+      PULSE_ALLOW_PUBLIC: "${PULSE_ALLOW_PUBLIC:-false}"
+      PULSE_ALLOW_TAILSCALE: "${PULSE_ALLOW_TAILSCALE:-false}"
+      PULSE_GITHUB_REPO: "${PULSE_GITHUB_REPO:-}"
+    ports:
+      # Panel: LAN IPv4 ONLY. Never bind 0.0.0.0 or [::] here —
+      # that would expose it beyond the LAN (incl. public IPv6).
+      # aria2 RPC (6800) is deliberately NOT published.
+      # SMB (445) is NOT published by default: debian-server's host
+      # Samba already owns 445. Uncomment only on a host where 445
+      # is free, keeping the LAN host_ip binding.
+      - target: 8787
+        published: 8787
+        protocol: tcp
+        host_ip: ${PANEL_BIND_IP:-192.168.1.17}
+      # Torrent peer port (TCP+UDP for DHT/uTP): bound to the LAN IPv4
+      # only, never IPv6. Outbound peers work without any forwarding;
+      # for inbound peers, forward 51413 TCP+UDP on the router to
+      # 192.168.1.17. IPv6 inbound stays impossible (ULA + lan-lock).
+      - target: 51413
+        published: 51413
+        protocol: tcp
+        host_ip: ${PANEL_BIND_IP:-192.168.1.17}
+      - target: 51413
+        published: 51413
+        protocol: udp
+        host_ip: ${PANEL_BIND_IP:-192.168.1.17}
+      # - target: 445
+      #   published: 445
+      #   protocol: tcp
+      #   host_ip: ${PANEL_BIND_IP:-192.168.1.17}
+    volumes:
+      - ./data:/data
+      - ./library:/library
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - pulse-net
+
+networks:
+  pulse-net:
+    name: pulse-net
+    enable_ipv6: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+    ipam:
+      config:
+        # ULA (unique local) — private, non-routable. Outbound IPv6
+        # works via masquerade; nothing on the internet can route
+        # inbound to this subnet. Inbound panel access is LAN IPv4
+        # only (port binding above + scripts/lan-lock.sh firewall).
+        - subnet: fd42:7d3a:11ab:17::/64
