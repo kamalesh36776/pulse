@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Pulse — Telegram Downloads</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5"/>
+</head>
+<body>
+  <div id="gate" class="gate"></div>
+  <div id="app" class="app hidden">
+    <aside>
+      <div class="brand">
+        <div class="mark"></div>
+        <div>
+          <strong>Pulse</strong>
+          <small>Telegram → Library</small>
+        </div>
+      </div>
+      <nav>
+        <button data-view="overview" class="on">Overview</button>
+        <button data-view="downloads">Downloads</button>
+        <button data-view="settings">Setup</button>
+        <button data-view="smb">SMB share</button>
+      </nav>
+      <div class="aside-foot">
+        <span id="botChip" class="chip">Bot</span>
+        <span id="versionChip" class="chip" title="Pulse version">v…</span>
+        <button id="logoutBtn" class="ghost">Log out</button>
+      </div>
+    </aside>
+    <main>
+      <header class="top">
+        <h1 id="title">Overview</h1>
+        <div class="top-actions">
+          <button id="startBtn" class="primary">Start bot</button>
+          <button id="stopBtn" class="danger">Stop</button>
+        </div>
+      </header>
+      <p id="toast" class="toast hidden"></p>
+      <p id="updateBanner" class="toast hidden"></p>
+
+      <section id="view-overview" class="view">
+        <div class="stats" id="stats"></div>
+        <div class="card">
+          <h2>Active transfers</h2>
+          <div id="liveList" class="list"></div>
+        </div>
+        <div class="card">
+          <h2>Recent log</h2>
+          <pre id="logBox" class="log"></pre>
+        </div>
+      </section>
+
+      <section id="view-downloads" class="view hidden">
+        <div class="card">
+          <h2>Add a link</h2>
+          <p class="hint">Magnet or HTTP — same as sending it in Telegram.</p>
+          <label>URL<input id="addUrl" placeholder="magnet:?xt=... or https://..."></label>
+          <label>Folder
+            <select id="addFolder" style="width:100%;margin-top:6px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#0d1118;color:var(--txt)">
+              <option>movies</option><option>series</option><option>anime</option><option>4k</option><option>songs</option>
+            </select>
+          </label>
+          <div class="actions"><button id="addBtn" class="primary">Queue download</button></div>
+        </div>
+        <div class="card">
+          <h2>aria2 / torrents</h2>
+          <p class="hint">Pause, resume or drop a transfer. Finished torrents are removed automatically — media stays.</p>
+          <div id="ariaList" class="list"></div>
+        </div>
+        <div class="card">
+          <h2>Job queue</h2>
+          <div id="jobList" class="list"></div>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view hidden">
+        <div class="card">
+          <h2>Telegram</h2>
+          <div class="grid2">
+            <label>API ID<input id="tgId"></label>
+            <label>API hash<input id="tgHash"></label>
+          </div>
+          <label>Phone<input id="tgPhone" placeholder="+91xxxxxxxxxx"></label>
+          <div class="actions">
+            <button id="sendCodeBtn" class="primary">Send login code</button>
+          </div>
+          <div class="grid2">
+            <label>Login code<input id="tgCode"></label>
+            <label>2FA password<input id="tg2fa" type="password"></label>
+          </div>
+          <div class="actions">
+            <button id="verifyBtn">Verify Telegram</button>
+            <label>BotFather bot token (inline buttons, optional)
+              <input id="botToken" type="password" placeholder="123456:ABC-… from @BotFather" autocomplete="off">
+            </label>
+            <button id="botTokenBtn">Save bot token</button>
+            <p class="hint">Create a bot with @BotFather, add it as admin to your
+            channel, paste its token here, then restart the bot. Progress cards
+            get real ⏸ ▶️ ❌ buttons. Leave empty to use text controls.</p>
+          </div>
+          <p class="hint">Load chats, tick every group that should feed the library, then save. The account must already be a member.</p>
+          <div class="actions">
+            <button id="listChatsBtn">Load my chats</button>
+            <button id="saveChanBtn" class="primary">Save selected chats</button>
+          </div>
+          <input id="chatFilter" placeholder="Filter chats…">
+          <div id="chatChips" class="chips"></div>
+          <div id="dialogBox" class="chat-list"></div>
+          <textarea id="tgChan" class="hidden" aria-hidden="true"></textarea>
+        </div>
+        <div class="card">
+          <h2>aria2 RPC secret</h2>
+          <p class="hint">Protects the local aria2 RPC port. Leave blank to keep the current one. Takes effect after a container restart.</p>
+          <label>Secret<input id="ariaSecret" type="password" placeholder="unchanged"></label>
+          <div class="actions">
+            <button id="saveAriaBtn" class="primary">Save secret</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Jellyfin</h2>
+          <label>URL<input id="jfUrl"></label>
+          <label>API key<input id="jfKey"></label>
+          <div class="actions">
+            <button id="saveJfBtn" class="primary">Save and test</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-smb" class="view hidden">
+        <div class="card">
+          <h2>Share this library on the LAN</h2>
+          <p class="hint">This Debian machine is the SMB server. Other devices (Ubuntu Jellyfin, PCs) connect here. Path: <code>\\192.168.1.17\library</code></p>
+          <label>Share name<input id="smbShare" value="library"></label>
+          <div class="grid2">
+            <label>Username others will use<input id="smbUser" value="pulse"></label>
+            <label>Password<input id="smbPass" type="password" placeholder="set when enabling"></label>
+          </div>
+          <div class="actions">
+            <button id="smbEnableBtn" class="primary">Enable SMB</button>
+            <button id="smbDisableBtn" class="danger">Disable SMB</button>
+          </div>
+          <p id="smbStatus" class="hint"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js?v=5"></script>
+</body>
+</html>
