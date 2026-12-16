@@ -1,0 +1,187 @@
+# Changelog
+
+All notable changes to Pulse are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [2.2.8] - 2026-12-17
+
+### Fixed
+- Torrent restart-from-zero root cause: completing/cancelling one
+  job purged every .aria2 control file in the destination folder,
+  breaking resume for other active torrents. Cleanup is now scoped
+  to the finishing job's own files only.
+
+## [2.2.7] - 2026-12-17
+
+### Changed
+- Transient error/retry/failed/duplicate messages auto-delete after
+  10 seconds; only the active download card stays in the channel.
+
+## [2.2.6] - 2026-12-17
+
+### Fixed
+- Torrents never seed (seed-time/ratio 0, detach-seed-only) and are
+  removed from aria2 on completion with leftovers purged.
+- Restart recovery: aria2 session restore disabled (jobs DB owns
+  recovery, duplicates caused control-file errors) and
+  --allow-overwrite=true so partial torrents resume cleanly.
+
+## [2.2.5] - 2026-12-17
+
+### Fixed
+- Torrent renaming: multi-label site prefixes (www.1TamilMV.de -)
+  stripped, stray parentheses removed (Spectre (2015), not
+  "www 1TamilMV de - Spectre ( (2015)"), progress cards show the
+  clean name during download, release junk (txt/jpg/nfo) and the
+  empty release folder are pruned on completion.
+
+## [2.2.4] - 2026-12-17
+
+### Fixed
+- Restart no longer deletes partial downloads: cancel-cleanup now
+  runs only on explicit user cancel, shutdown keeps .part/aria2
+  partials and resumes from the saved offset.
+- Pause state persists in job meta and is restored after restart.
+
+## [2.2.3] - 2026-12-17
+
+### Fixed
+- Bot companion now uses the Telegram Bot API directly
+  (sendMessage/editMessageText/getUpdates) instead of a Telethon
+  bot client, which could not resolve/post to the channel.
+
+## [2.2.2] - 2026-12-17
+
+### Fixed
+- Bot companion startup: bots cannot call GetDialogs, which killed
+  the companion. Channel peer is now resolved via the user client
+  (InputPeerChannel with access hash).
+
+## [2.2.1] - 2026-12-17
+
+### Fixed
+- If the BotFather companion cannot post (not added as channel
+  admin yet), cards fall back to the user account instead of
+  silently disappearing; companion caches channel entity on start.
+
+## [2.2.0] - 2026-12-17
+
+### Added
+- Optional BotFather companion for real inline buttons: set
+  TG_BOT_TOKEN in the panel (Telegram section), add the bot as
+  channel admin, restart the bot. Progress cards then carry
+  ⏸ Pause / ▶️ Resume / ❌ Cancel buttons (owner-only taps);
+  menu card gets Pause/Resume/Cancel-all. Without a token,
+  text controls keep working exactly as before.
+
+## [2.1.0] - 2026-12-17
+
+### Added
+- Telegram menu (`menu`) and ID-free controls: `pause`/`resume`/
+  `cancel` act on the latest job, replying to a progress card
+  controls that job, `pause all`/`resume all`/`cancel all` for
+  everything. Pause/resume works for aria2, Telegram-file and
+  gdown downloads. (Inline buttons need a BotFather bot account;
+  user accounts cannot send them.)
+
+## [2.0.6] - 2026-12-17
+
+### Changed
+- Cancelling any download (magnet, torrent, HTTP, Drive incl. gdown,
+  Telegram file) now clears its partial files, .aria2 controls and
+  empty torrent folders. Previously partials were kept.
+
+## [2.0.5] - 2026-12-17
+
+### Fixed
+- Telethon pinned to 1.46.0: 1.38.1 could not read the existing
+  session file (newer schema with tmp_auth_key), bot crashed on start.
+
+## [2.0.4] - 2026-12-17
+
+### Fixed
+- Torrent peer port moved 6881 -> 51413 (6881 already used by the
+  qBittorrent container on debian-server).
+
+## [2.0.3] - 2026-12-17
+
+### Changed
+- Samba: Pulse detects and uses the host's existing Samba server; it
+  never creates a second SMB server (managed smbd only with
+  PULSE_SMB_MANAGED=true and no existing server). Image drops the
+  samba package; container no longer privileged.
+- Web UI polish: self-contained fonts (no external requests), view
+  transitions, hover/focus states, live-dot pulse, mobile layout with
+  sticky nav and 44px touch targets, reduced-motion support.
+
+## [2.0.2] - 2026-12-17
+
+### Changed
+- Renaming + Jellyfin organisation now applies to every download type
+  (magnet, torrent, HTTP, Google Drive incl. gdown fallback, Telegram
+  file), not just torrents.
+- Per-type aria2 connection tuning: torrents get DHT/PEX/LPD + 200
+  peers; HTTP/Drive get 16 parallel connections, 1M pieces, retries.
+
+## [2.0.1] - 2026-12-17
+
+### Added
+- Torrent speed tuning: DHT/DHT6, peer exchange, LPD, fixed peer port
+  51413 (TCP+UDP, LAN-IPv4 bound; router-forward for inbound peers),
+  200 max peers, extra public trackers, disk cache, async DNS.
+- Firewall rules for the torrent port: IPv4 inbound allowed, IPv6
+  inbound dropped (panel rules unchanged).
+- Smarter torrent renaming: release-group/site prefixes, bracket tags,
+  multi-episode (S01E01-E02), anime numbering, language tags; files
+  organised into Jellyfin layout (Show/Season 01/, Movie (Year)/)
+  with subtitle companions renamed to match.
+
+## [2.0.0] - 2026-12-17
+
+Complete modular rebuild of the original single-file bot + panel.
+Drop-in compatible: same `data/` layout, `jobs.db` schema, `web.json`
+format, `.env` keys, panel endpoint paths and Telegram commands.
+
+### Added
+- `pulse/` package split by concern (config, jobs, rename, commands,
+  downloaders, aria2 client, jellyfin, bot, web, auth, smb, netguard,
+  updates) — no more 1,200-line monolith.
+- Unit tests (rename, command parsing, auth, job DB, netguard, panel).
+- `/healthz`, `/api/version`, `/api/update/check` endpoints; version and
+  update banner in the panel UI.
+- App-level LAN guard: panel rejects non-private source IPs
+  (`PULSE_ALLOW_PUBLIC`, opt-in `PULSE_ALLOW_TAILSCALE`).
+- `scripts/lan-lock.sh` (idempotent, `--check`) + systemd unit so the
+  LAN-only firewall rules survive reboot.
+- `scripts/update.sh`: GitHub-release upgrade with backup, health
+  check and automatic rollback (`--check`, `--yes`).
+- CI + release GitHub workflows, Dependabot config.
+- Docker healthcheck; `samba`/`passwd`/`procps` in the image so the
+  SMB feature can actually start (missing in the old image).
+- aria2 secret can be set from the panel (Setup page).
+
+### Changed
+- Session cookies are now timed (14-day server-side expiry); upgrading
+  asks for one fresh panel login. Existing `web.json` keeps working.
+- aria2 progress polling backs off (2s resolving → 5s transferring);
+  progress edits remain throttled.
+- Panel "add link" folder is whitelisted to the five library folders.
+- Cancelling a finished/missing job from the panel returns 404.
+- Graceful bot shutdown: running jobs return to `pending` and resume
+  on next start instead of being marked cancelled.
+- Jellyfin calls use stdlib HTTP (dropped the `requests` dependency).
+
+### Fixed
+- Web UI now HTML-escapes file/job/chat names (stored-XSS via a
+  crafted filename was possible before).
+- Login throttling (10 failures / 5 min per IP).
+- Secret files (`telegram.session`, `.env`, `web.json`, `smb.cred`)
+  are forced to mode 600 on startup.
+
+## [1.x] - pre-2026-12-17
+
+Original `bot.py` + `web.py` stack (Telegram downloader, aria2,
+smart rename, FastAPI panel, SMB share).
