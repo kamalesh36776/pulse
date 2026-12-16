@@ -1,0 +1,349 @@
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function bytes(n) {
+  n = Number(n) || 0;
+  const u = ["B","KB","MB","GB","TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length-1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+
+function toast(msg, err=false) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.toggle("hidden", !msg);
+  el.classList.toggle("err", !!err);
+  if (msg) setTimeout(() => el.classList.add("hidden"), 4000);
+}
+
+async function api(url, opts={}) {
+  const res = await fetch(url, { credentials: "same-origin", ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    const msg = data.error || data.detail || "Wrong username or password";
+    if (String(url).includes("/api/login") || String(url).includes("/api/setup-admin")) {
+      throw new Error(msg);
+    }
+    showGate(await (await fetch("/api/me")).json());
+    throw new Error(msg);
+  }
+  if (!res.ok || data.ok === false) throw new Error(data.error || data.detail || res.statusText);
+  return data;
+}
+
+function form(obj) {
+  const f = new FormData();
+  Object.entries(obj).forEach(([k,v]) => f.append(k, v ?? ""));
+  return f;
+}
+
+function showGate(me) {
+  $("#app").classList.add("hidden");
+  const g = $("#gate");
+  g.classList.remove("hidden");
+  if (!me.has_admin) {
+    g.innerHTML = `<div class="gate-card">
+      <h1>Create admin</h1>
+      <p>First launch. This login is only for the panel.</p>
+      <label>Username<input id="gUser" value="admin"></label>
+      <label>Password<input id="gPass" type="password"></label>
+      <div class="actions"><button class="primary" id="gGo">Create and enter</button></div>
+      <p class="hint" id="gErr"></p>
+    </div>`;
+    $("#gGo").onclick = async () => {
+      try {
+        await api("/api/setup-admin", { method: "POST", body: form({ user: $("#gUser").value, password: $("#gPass").value }) });
+        await boot();
+      } catch (e) { $("#gErr").textContent = e.message; }
+    };
+    return;
+  }
+  g.innerHTML = `<div class="gate-card">
+    <h1>Pulse</h1>
+    <p>Sign in to the download panel.</p>
+    <label>Username<input id="gUser"></label>
+    <label>Password<input id="gPass" type="password"></label>
+    <div class="actions"><button class="primary" id="gGo">Enter</button></div>
+    <p class="hint" id="gErr"></p>
+  </div>`;
+  $("#gGo").onclick = async () => {
+    try {
+      await api("/api/login", { method: "POST", body: form({ user: $("#gUser").value, password: $("#gPass").value }) });
+      await boot();
+    } catch (e) { $("#gErr").textContent = e.message; }
+  };
+}
+
+function rowHtml(name, meta, pct, actions) {
+  const w = Math.max(0, Math.min(100, Number(pct) || 0));
+  return `<div class="row">
+    <div class="row-top"><div class="name">${esc(name)}</div><div class="row-actions">${actions}</div></div>
+    <div class="meta">${esc(meta)}</div>
+    <div class="bar"><i style="width:${w}%"></i></div>
+  </div>`;
+}
+
+function selectedIds() {
+  const box = $("#tgChan");
+  if (!box) return [];
+  return [...new Set(box.value.split(/[\s,;]+/).filter(Boolean))];
+}
+
+function setSelectedIds(ids) {
+  $("#tgChan").value = [...new Set(ids)].join("\n");
+  drawChips();
+  $$(".chat-row").forEach(row => {
+    const id = row.getAttribute("data-id");
+    const on = ids.includes(id);
+    row.classList.toggle("on", on);
+    const cb = row.querySelector("input");
+    if (cb) cb.checked = on;
+  });
+}
+
+function drawChips() {
+  const el = $("#chatChips");
+  if (!el) return;
+  const names = Object.fromEntries((window._dialogs || []).map(d => [String(d.id), d.name]));
+  el.innerHTML = selectedIds().map(id =>
+    `<span class="chip-id">${esc(names[id] || id)} <button data-x="${esc(id)}">×</button></span>`
+  ).join("");
+  $$("#chatChips [data-x]").forEach(b => b.onclick = () => {
+    setSelectedIds(selectedIds().filter(x => x !== b.getAttribute("data-x")));
+  });
+}
+
+function renderChatList() {
+  const box = $("#dialogBox");
+  if (!box) return;
+  const picked = new Set(selectedIds());
+  const q = (($("#chatFilter") && $("#chatFilter").value) || "").toLowerCase();
+  const rows = (window._dialogs || []).filter(d =>
+    !q || String(d.name).toLowerCase().includes(q) || String(d.id).includes(q)
+  );
+  box.innerHTML = rows.length ? rows.map(d => `
+    <label class="chat-row ${picked.has(String(d.id)) ? "on" : ""}" data-id="${esc(d.id)}">
+      <input type="checkbox" ${picked.has(String(d.id)) ? "checked" : ""}>
+      <span>${esc(d.name)}</span>
+      <small>${esc(d.id)}</small>
+    </label>`).join("") : `<div class="empty">No chats match.</div>`;
+  $$(".chat-row").forEach(row => {
+    const cb = row.querySelector("input");
+    const sync = () => {
+      const id = row.getAttribute("data-id");
+      const cur = selectedIds();
+      if (cb.checked && !cur.includes(id)) cur.push(id);
+      if (!cb.checked) setSelectedIds(cur.filter(x => x !== id));
+      else setSelectedIds(cur);
+    };
+    row.addEventListener("click", ev => {
+      if (ev.target.tagName !== "INPUT") cb.checked = !cb.checked;
+      sync();
+    });
+  });
+  drawChips();
+}
+
+function filterChats() { renderChatList(); }
+
+let filled = false;
+function fillForms(s) {
+  if (filled) return;
+  filled = true;
+  const e = s.env || {};
+  $("#tgId").value = e.TG_API_ID || "";
+  $("#tgHash").value = e.TG_API_HASH || "";
+  $("#tgPhone").value = e.TG_PHONE || "";
+  $("#tgChan").value = (e.TG_CHANNEL_ID || "").replace(/,/g, "\n");
+  drawChips();
+  $("#jfUrl").value = e.JELLYFIN_URL || "";
+  $("#jfKey").value = e.JELLYFIN_KEY || "";
+  const smb = s.smb || {};
+  $("#smbShare").value = smb.share || "library";
+  $("#smbUser").value = smb.username || "pulse";
+}
+
+function render(s) {
+  fillForms(s);
+  $("#botChip").textContent = s.bot ? "Bot running" : "Bot stopped";
+  const vc = $("#versionChip");
+  if (vc && s.version) vc.textContent = "v" + s.version;
+  $("#botChip").className = "chip " + (s.bot ? "on" : "off");
+  const lib = s.library || {};
+  const jf = s.jellyfin || {};
+  const activeJobs = (s.jobs || []).filter(j => j.state === "running" || j.state === "pending");
+  $("#stats").innerHTML = [
+    ["Bot", s.bot ? "Running" : "Stopped", s.bot ? "ok" : "bad"],
+    ["Telegram", s.telegram_session ? "Session saved" : "Login needed", s.telegram_session ? "ok" : "warn"],
+    ["Jellyfin", jf.ok ? jf.detail : jf.detail || "—", jf.ok ? "ok" : "bad"],
+    ["Library", lib.smb_serving || lib.smb_mounted ? "Sharing on LAN" : "Local /library", lib.smb_serving || lib.smb_mounted ? "ok" : "warn"],
+    ["Active", String(activeJobs.length + (s.aria||[]).length), ""],
+    ["Access", (s.security && s.security.bind) || "192.168.1.17:8787", "ok"],
+  ].map(([k,v,c]) => `<div class="stat"><span>${esc(k)}</span><b class="${esc(c)}">${esc(v)}</b></div>`).join("");
+
+  const live = (s.aria || []).filter(d => d.status === "active" || d.status === "waiting" || d.status === "paused");
+  $("#liveList").innerHTML = live.length ? live.map(d =>
+    rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s · ${d.peers||0} peers`, d.progress,
+      `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
+       <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
+       <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`)
+  ).join("") : `<div class="empty"><strong>Nothing moving yet</strong>Send a file or magnet in Telegram, or queue a link under Downloads.</div>`;
+
+  $("#ariaList").innerHTML = (s.aria || []).length ? s.aria.map(d =>
+    rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s`, d.progress,
+      `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
+       <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
+       <button data-aria="${esc(d.gid)}" data-act="cancel">Remove torrent</button>`)
+  ).join("") : `<div class="empty"><strong>Torrent list is clear</strong>Finished torrents vanish on purpose. The video stays in the library.</div>`;
+
+  $("#jobList").innerHTML = (s.jobs || []).length ? s.jobs.map(j =>
+    rowHtml(`#${j.id} · ${j.name}`, `${j.type} · ${j.state} · ${j.dest || ""}`, j.progress,
+      (j.state === "running" || j.state === "pending")
+        ? `<button data-job="${j.id}">Cancel</button>` : "")
+  ).join("") : `<div class="empty"><strong>Queue is empty</strong>New Telegram files and links will land here with progress.</div>`;
+
+  $("#logBox").textContent = s.log || "(no log yet)";
+  const smbOn = lib.smb_serving || lib.smb_mounted || (s.smb && s.smb.enabled);
+  const unc = (s.smb && s.smb.unc) || "\\\\192.168.1.17\\library";
+  $("#smbStatus").innerHTML = smbOn
+    ? `<span class="ok">This machine is sharing.</span> Connect from Ubuntu/Jellyfin as <code>${esc(unc)}</code>`
+    : `<span class="warn">SMB server is off.</span> Files stay on this Debian box until you enable.`;
+}
+
+async function refresh() {
+  try {
+    const s = await api("/api/state");
+    render(s);
+  } catch (e) {
+    if (e.message !== "auth") console.warn(e);
+  }
+}
+
+function bind() {
+  $$("nav button").forEach(b => b.onclick = () => {
+    $$("nav button").forEach(x => x.classList.toggle("on", x === b));
+    $$(".view").forEach(v => v.classList.add("hidden"));
+    $("#view-" + b.dataset.view).classList.remove("hidden");
+    $("#title").textContent = b.textContent;
+  });
+  $("#logoutBtn").onclick = async () => { await api("/api/logout", { method: "POST" }); location.reload(); };
+  $("#startBtn").onclick = async () => { try { await api("/api/bot/start", { method: "POST" }); toast("Bot start requested"); refresh(); } catch(e){ toast(e.message,true);} };
+  $("#stopBtn").onclick = async () => { try { await api("/api/bot/stop", { method: "POST" }); toast("Bot stopped"); refresh(); } catch(e){ toast(e.message,true);} };
+
+  $("#sendCodeBtn").onclick = async () => {
+    try {
+      const d = await api("/api/tg/send-code", { method: "POST", body: form({
+        api_id: $("#tgId").value, api_hash: $("#tgHash").value, phone: $("#tgPhone").value
+      })});
+      toast(d.detail || "Code sent");
+    } catch(e){ toast(e.message,true); }
+  };
+  const btBtn = $("#botTokenBtn");
+  if (btBtn) btBtn.onclick = async () => {
+    try {
+      const d = await api("/api/bot-token", { method: "POST",
+        body: form({ token: $("#botToken").value }) });
+      toast(d.detail || "Saved"); $("#botToken").value = ""; refresh();
+    } catch (e) { toast(e.message, true); }
+  };
+  $("#verifyBtn").onclick = async () => {
+    try {
+      const d = await api("/api/tg/verify", { method: "POST", body: form({
+        code: $("#tgCode").value, password: $("#tg2fa").value
+      })});
+      toast(d.detail || "Verified");
+    } catch(e){ toast(e.message,true); }
+  };
+  $("#saveChanBtn").onclick = async () => {
+    try {
+      const d = await api("/api/tg/channel", { method: "POST", body: form({ channel_id: selectedIds().join(",") })});
+      toast(d.detail || "Chats saved — bot restarted");
+    } catch(e){ toast(e.message,true); }
+  };
+  const filt = $("#chatFilter");
+  if (filt) filt.addEventListener("input", () => filterChats());
+  $("#listChatsBtn").onclick = async () => {
+    try {
+      const d = await api("/api/tg/dialogs");
+      window._dialogs = d.dialogs || [];
+      renderChatList();
+      toast("Tick the groups, then Save selected chats");
+    } catch(e){ toast(e.message,true); }
+  };
+  $("#saveJfBtn").onclick = async () => {
+    try {
+      const d = await api("/api/jellyfin", { method: "POST", body: form({ url: $("#jfUrl").value, key: $("#jfKey").value })});
+      toast(d.detail || "Saved", !d.ok);
+    } catch(e){ toast(e.message,true); }
+  };
+
+  const smb = async (action) => {
+    try {
+      const d = await api("/api/smb", { method: "POST", body: form({
+        share: $("#smbShare").value,
+        username: $("#smbUser").value, password: $("#smbPass").value,
+        action
+      })});
+      toast(d.detail || action);
+      refresh();
+    } catch(e){ toast(e.message,true); }
+  };
+  $("#addBtn").onclick = async () => {
+    try {
+      const d = await api("/api/add", { method: "POST", body: form({
+        url: $("#addUrl").value, folder: $("#addFolder").value
+      })});
+      toast(d.detail || "Queued");
+      $("#addUrl").value = "";
+      refresh();
+    } catch(e){ toast(e.message,true); }
+  };
+  const ariaBtn = $("#saveAriaBtn");
+  if (ariaBtn) ariaBtn.onclick = async () => {
+    try {
+      const d = await api("/api/aria-secret", { method: "POST", body: form({ secret: $("#ariaSecret").value })});
+      toast(d.detail || "Saved");
+      $("#ariaSecret").value = "";
+    } catch(e){ toast(e.message,true); }
+  };
+  $("#smbEnableBtn").onclick = () => smb("enable");
+  $("#smbDisableBtn").onclick = () => smb("disable");
+
+  document.body.addEventListener("click", async (ev) => {
+    const a = ev.target.closest("[data-aria]");
+    if (a) {
+      try { await api(`/api/aria/${a.dataset.aria}/${a.dataset.act}`, { method: "POST" }); refresh(); }
+      catch(e){ toast(e.message,true); }
+    }
+    const j = ev.target.closest("[data-job]");
+    if (j) {
+      try { await api(`/api/job/${j.dataset.job}/cancel`, { method: "POST" }); refresh(); }
+      catch(e){ toast(e.message,true); }
+    }
+  });
+}
+
+async function boot() {
+  const me = await fetch("/api/me").then(r => r.json());
+  if (!me.authed) { showGate(me); return; }
+  $("#gate").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  await refresh();
+  // Report (never execute) available updates; upgrade via scripts/update.sh.
+  try {
+    const u = await api("/api/update/check");
+    if (u.update_available) {
+      const b = $("#updateBanner");
+      b.innerHTML = `Update available: v${esc(u.current)} → v${esc(u.latest)}. ` +
+        `Run <code>scripts/update.sh</code> on the server. ` +
+        (u.release_url ? `<a href="${esc(u.release_url)}" target="_blank" rel="noopener">Release notes</a>` : "");
+      b.classList.remove("hidden");
+    }
+  } catch(e) { /* offline / not configured — stay silent */ }
+}
+
+bind();
+boot();
+setInterval(() => { if (!$("#app").classList.contains("hidden")) refresh(); }, 2500);
