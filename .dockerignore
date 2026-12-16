@@ -1,0 +1,12 @@
+.git
+.github
+tests
+scripts
+data
+library
+.env
+__pycache__
+*.py[cod]
+.pytest_cache
+README.md
+CHANGELOG.md
