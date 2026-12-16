@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulse"
+version = "2.0.0"
+description = "Telegram to Jellyfin library downloader with web panel"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.setuptools]
+packages = ["pulse"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# Broad `except Exception` at network/subprocess boundaries is deliberate
+# (always logged), so BLE is not selected.
+select = ["E", "F", "I", "UP", "PLW1510"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
