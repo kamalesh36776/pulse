@@ -1,0 +1,82 @@
+"""Web panel tests — skipped automatically when fastapi is not installed."""
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+try:
+    from fastapi.testclient import TestClient
+    HAVE_FASTAPI = True
+except ImportError:
+    HAVE_FASTAPI = False
+
+
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class TestWebPanel(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["BOT_BASE_DIR"] = str(root / "data")
+        os.environ["LIBRARY_ROOT"] = str(root / "library")
+        from pulse.config import Settings
+        from pulse.web import create_app
+
+        settings = Settings(data_dir=root / "data", library_root=root / "library")
+        # TestClient has no real source IP; guard logic is unit-tested in test_core
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        self.client = TestClient(create_app(settings))
+
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+
+    def test_healthz_and_auth_gate(self):
+        self.assertEqual(self.client.get("/healthz").json(), {"ok": True})
+        self.assertEqual(self.client.get("/api/state").status_code, 401)
+        self.assertEqual(self.client.post("/api/bot/start").status_code, 401)
+        me = self.client.get("/api/me").json()
+        self.assertFalse(me["has_admin"])
+
+    def test_setup_login_state_logout(self):
+        resp = self.client.post(
+            "/api/setup-admin", data={"user": "kamal", "password": "secret1"})
+        self.assertEqual(resp.status_code, 200)
+        # Second setup is refused
+        resp = self.client.post(
+            "/api/setup-admin", data={"user": "x", "password": "secret1"})
+        self.assertEqual(resp.status_code, 400)
+        state = self.client.get("/api/state")
+        self.assertEqual(state.status_code, 200)
+        self.assertIn("jobs", state.json())
+        self.client.post("/api/logout")
+        self.assertEqual(self.client.get("/api/state").status_code, 401)
+        resp = self.client.post(
+            "/api/login", data={"user": "kamal", "password": "wrong"})
+        self.assertEqual(resp.status_code, 401)
+        resp = self.client.post(
+            "/api/login", data={"user": "kamal", "password": "secret1"})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_add_validates_folder_and_url(self):
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+        resp = self.client.post("/api/add", data={
+            "url": "https://example.com/a.mkv", "folder": "../etc"})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/add", data={
+            "url": "ftp://example.com/a", "folder": "movies"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_cancel_missing_job_404(self):
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+        self.assertEqual(
+            self.client.post("/api/job/9999/cancel").status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
