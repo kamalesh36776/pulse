@@ -1,0 +1,13 @@
+[Unit]
+Description=Pulse panel LAN-only firewall rules
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Adjust the path to where the stack lives on this machine.
+ExecStart=/opt/stacks/tg-jellyfin-bot/scripts/lan-lock.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
