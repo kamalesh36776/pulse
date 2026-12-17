@@ -21,7 +21,9 @@ services:
       PANEL_LAN_HOST: ${PANEL_BIND_IP:-192.168.1.17}
       PULSE_ALLOW_PUBLIC: "${PULSE_ALLOW_PUBLIC:-false}"
       PULSE_ALLOW_TAILSCALE: "${PULSE_ALLOW_TAILSCALE:-false}"
-      PULSE_GITHUB_REPO: "${PULSE_GITHUB_REPO:-}"
+      PULSE_GITHUB_REPO: "${PULSE_GITHUB_REPO:-kamalesh36776/pulse}"
+      # Only needed when that repo is private (read-only Contents token).
+      PULSE_GITHUB_TOKEN: "${PULSE_GITHUB_TOKEN:-}"
     ports:
       # Panel: LAN IPv4 ONLY. Never bind 0.0.0.0 or [::] here —
       # that would expose it beyond the LAN (incl. public IPv6).
