@@ -456,3 +456,265 @@ class TestJobContextDeleteLater(unittest.TestCase):
 
     def test_default_delete_later_is_noop(self):
         self._ctx().delete_later("card", 30)  # must not raise
+
+
+class Test241SegmentedDownload(unittest.IsolatedAsyncioTestCase):
+    """2.4.1 regressions: segment orphans, untrusted sidecar, short
+    chunk/write marked done. Uses a fake Telethon client; 8 MiB so
+    the parallel path (4 workers x 4 chunks) is exercised."""
+
+    def _harness(self, tmp, tg, total=None):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import TG_CHUNK_SIZE, JobContext
+
+        total = total if total is not None else TG_CHUNK_SIZE * 16
+        dest = Path(tmp) / "movies"
+        dest.mkdir(parents=True, exist_ok=True)
+        document = SimpleNamespace(
+            size=total, id=111, access_hash=222,
+            attributes=[SimpleNamespace(file_name="Movie.2024.mkv")])
+        event = SimpleNamespace(id=5, document=document)
+        store = SimpleNamespace(
+            get_state=lambda job_id: "running",
+            patch_meta=lambda *a, **k: None,
+            set_state=lambda *a, **k: None)
+
+        async def reply(ev, text):
+            return SimpleNamespace(id=99)
+
+        async def edit(msg, text, force=False):
+            return None
+
+        ctx = JobContext(
+            job_id=1, event=event, dest=str(dest), meta={},
+            settings=SimpleNamespace(data_dir=Path(tmp), ui_secs=10**12),
+            store=store, aria=None, tg=tg,
+            active={1: {"paused": False}}, reply=reply, edit=edit)
+        return ctx, dest
+
+    @staticmethod
+    def _data(total):
+        from pulse.downloaders import TG_CHUNK_SIZE
+
+        return b"".join(bytes([i % 251]) * TG_CHUNK_SIZE
+                        for i in range(total // TG_CHUNK_SIZE))
+
+    def _full_tg(self, data, calls=None):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import TG_CHUNK_SIZE
+
+        async def iter_download(document, offset=0, request_size=None,
+                                limit=None):
+            if calls is not None:
+                calls.append(offset)
+            sent = 0
+            while limit is None or sent < limit:
+                chunk = data[offset + sent * TG_CHUNK_SIZE:
+                             offset + (sent + 1) * TG_CHUNK_SIZE]
+                if not chunk:
+                    return
+                yield chunk
+                sent += 1
+
+        return SimpleNamespace(iter_download=iter_download)
+
+    async def test_segment_error_cancels_siblings_before_return(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(total)
+        cancelled = []
+
+        async def iter_download(document, offset=0, request_size=None,
+                                limit=None):
+            if offset == 0:
+                raise RuntimeError("segment boom")
+            yield data[offset:offset + TG_CHUNK_SIZE]
+            try:
+                await asyncio.sleep(30)  # orphan would linger here
+            except asyncio.CancelledError:
+                cancelled.append(offset)
+                raise
+            yield data[offset + TG_CHUNK_SIZE:
+                       offset + 2 * TG_CHUNK_SIZE]  # pragma: no cover
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._harness(
+                tmp, SimpleNamespace(iter_download=iter_download), total)
+            with self.assertRaises(RuntimeError):
+                await asyncio.wait_for(file_dl(ctx), timeout=5)
+            # All three siblings were cancelled and awaited, not left
+            # running against the closed fd.
+            self.assertEqual(sorted(cancelled),
+                             [TG_CHUNK_SIZE * 4, TG_CHUNK_SIZE * 8,
+                              TG_CHUNK_SIZE * 12])
+            self.assertEqual(
+                [t for t in asyncio.all_tasks()
+                 if t is not asyncio.current_task()], [])
+            sidecar = dest / "Movie (2024).mkv.part.json"
+            saved = json.loads(sidecar.read_text())
+            self.assertEqual(sum(saved["done"]), 3)  # one chunk each
+            self.assertEqual(saved["doc_id"], "111")
+            self.assertFalse((dest / "Movie (2024).mkv").exists())
+
+    async def test_sidecar_without_part_is_not_trusted(self):
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(total)
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._harness(tmp, self._full_tg(data, calls), total)
+            # Bitmap claims everything done, but there is no .part:
+            # honouring it would yield a zero-holed "complete" file.
+            (dest / "Movie (2024).mkv.part.json").write_text(json.dumps(
+                {"total": total, "done": [True] * 16,
+                 "doc_id": "111", "doc_access_hash": "222"}))
+            await file_dl(ctx)
+            self.assertTrue(calls)  # chunks really re-downloaded
+            final = dest / "Movie (2024)" / "Movie (2024).mkv"
+            self.assertEqual(final.read_bytes(), data)
+
+    def test_load_sidecar_bitmap_validation(self):
+        from pulse.downloaders import load_sidecar_bitmap, write_sidecar_atomic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "f.mkv.part"
+            sidecar = Path(tmp) / "f.mkv.part.json"
+            done = [True, False, True]
+            write_sidecar_atomic(sidecar, 300, done, {"doc_id": "7"})
+            self.assertFalse(Path(str(sidecar) + ".tmp").exists())
+            # Missing .part, then wrong-size .part: not trusted.
+            self.assertIsNone(load_sidecar_bitmap(
+                part, sidecar, 300, 3, {"doc_id": "7"}))
+            part.write_bytes(b"x" * 299)
+            self.assertIsNone(load_sidecar_bitmap(
+                part, sidecar, 300, 3, {"doc_id": "7"}))
+            part.write_bytes(b"x" * 300)
+            self.assertEqual(load_sidecar_bitmap(
+                part, sidecar, 300, 3, {"doc_id": "7"}), done)
+            # Wrong document identity: not trusted.
+            self.assertIsNone(load_sidecar_bitmap(
+                part, sidecar, 300, 3, {"doc_id": "8"}))
+            # Legacy sidecar without identity still resumes.
+            write_sidecar_atomic(sidecar, 300, done)
+            self.assertEqual(load_sidecar_bitmap(
+                part, sidecar, 300, 3, {"doc_id": "7"}), done)
+
+    async def test_short_chunk_not_marked_done(self):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+
+        async def iter_download(document, offset=0, request_size=None,
+                                limit=None):
+            yield b"x" * (TG_CHUNK_SIZE - 1)  # one byte short
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._harness(
+                tmp, SimpleNamespace(iter_download=iter_download), total)
+            with self.assertRaises(RuntimeError):
+                await file_dl(ctx)
+            saved = json.loads(
+                (dest / "Movie (2024).mkv.part.json").read_text())
+            self.assertEqual(saved["done"], [False] * 16)
+            self.assertFalse((dest / "Movie (2024).mkv").exists())
+
+    async def test_short_pwrite_not_marked_done(self):
+        from unittest import mock
+
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(total)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._harness(tmp, self._full_tg(data), total)
+            with mock.patch("pulse.downloaders.os.pwrite",
+                            side_effect=lambda fd, chunk, off: len(chunk) - 1):
+                with self.assertRaises(RuntimeError):
+                    await file_dl(ctx)
+            saved = json.loads(
+                (dest / "Movie (2024).mkv.part.json").read_text())
+            self.assertEqual(saved["done"], [False] * 16)
+
+
+class Test241ButtonsSpeedLimitChart(unittest.IsolatedAsyncioTestCase):
+    def _service(self):
+        from pulse.bot import BotService
+
+        svc = BotService.__new__(BotService)
+        svc.bot_token = "token"
+        svc.channel_ids = [-100]
+        svc.owner_id = None
+        svc.active = {7: {"paused": False}}
+        svc._cards = {}
+        from types import SimpleNamespace
+
+        svc.store = SimpleNamespace(
+            get=lambda job_id: {"meta": {}, "state": "running"},
+            set_state=lambda *a, **k: None)
+        svc.aria = SimpleNamespace(pause=lambda gid: None,
+                                   resume=lambda gid: None)
+        calls = []
+
+        async def fake_bot_api(method, payload):
+            calls.append((method, payload))
+            return {}
+
+        svc._bot_api = fake_bot_api
+        return svc, calls
+
+    async def test_pause_resume_flips_inline_button(self):
+        from pulse.bot import _BotApiMessage
+
+        svc, calls = self._service()
+        svc._remember_card(_BotApiMessage(svc, -100, 42),
+                           "⬇️ **Downloading** · `#7`")
+        await svc._control_one(None, "pause", 7, quiet=True)
+        method, payload = calls[-1]
+        self.assertEqual(method, "editMessageReplyMarkup")
+        toggle = payload["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(toggle, {"text": "▶️ Resume",
+                                  "callback_data": "pulse:resume:7"})
+        await svc._control_one(None, "resume", 7, quiet=True)
+        toggle = calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(toggle["callback_data"], "pulse:pause:7")
+
+    async def test_callback_seeds_card_after_restart(self):
+        svc, calls = self._service()  # _cards empty, as after restart
+        await svc._on_bot_callback({
+            "id": "q1", "from": {"id": 1}, "data": "pulse:pause:7",
+            "message": {"message_id": 42, "chat": {"id": -100},
+                        "text": "Downloading #7"}})
+        method, payload = calls[-1]
+        self.assertEqual(method, "editMessageReplyMarkup")
+        self.assertEqual(payload["message_id"], 42)
+        toggle = payload["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(toggle["callback_data"], "pulse:resume:7")
+
+    def test_speed_limit_rpc_params_is_list(self):
+        from types import SimpleNamespace
+
+        from pulse.aria2_client import Aria2
+
+        seen = []
+        client = Aria2("localhost", 6800)
+        client._api = SimpleNamespace(client=SimpleNamespace(
+            call=lambda method, params: seen.append((method, params))))
+        client.set_speed_limit_kbps(500)
+        self.assertEqual(seen, [("aria2.changeGlobalOption",
+                                 [{"max-overall-download-limit": "500K"}])])
+
+    def test_chart_guarded_when_logged_out(self):
+        js = (Path(__file__).resolve().parent.parent
+              / "static" / "app.js").read_text()
+        draw = js[js.index("async function drawChart"):]
+        self.assertLess(draw.index('$("#app").classList.contains("hidden")'),
+                        draw.index('api("/api/history")'))
