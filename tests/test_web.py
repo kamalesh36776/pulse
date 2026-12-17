@@ -141,6 +141,51 @@ class TestPanel240(unittest.TestCase):
         self.client.get("/api/state")
         self.assertIn("samples", self.client.get("/api/history").json())
 
+    def test_settings_surfaces_aria2_error(self):
+        # 2.4.1: a failed speed-limit RPC must show the real error,
+        # not a misleading "applies when aria2 is up".
+        from unittest import mock
+
+        class Boom:
+            def __init__(self, *a, **k):
+                pass
+
+            def set_speed_limit_kbps(self, kbps):
+                raise RuntimeError("rpc exploded")
+
+        with mock.patch("pulse.web.Aria2", Boom):
+            r = self.client.post("/api/settings", data={
+                "workers": 3, "speed_limit_kbps": 500,
+                "cleanup_complete_secs": 30, "cleanup_transient_secs": 10,
+                "tg_parallel": 4})
+        self.assertEqual(r.json()["settings"]["speed_limit_kbps"], 500)
+        self.assertIn("NOT applied: rpc exploded", r.json()["detail"])
+
+    def test_saved_speed_limit_reapplied_at_startup(self):
+        from unittest import mock
+
+        from pulse.web import create_app
+
+        applied = []
+
+        class FakeAria:
+            def __init__(self, *a, **k):
+                pass
+
+            def set_speed_limit_kbps(self, kbps):
+                applied.append(kbps)
+
+        with mock.patch("pulse.web.Aria2", FakeAria):
+            self.client.post("/api/settings", data={
+                "workers": 3, "speed_limit_kbps": 123,
+                "cleanup_complete_secs": 30, "cleanup_transient_secs": 10,
+                "tg_parallel": 4})
+            applied.clear()
+            with TestClient(create_app(self.settings),
+                            raise_server_exceptions=False):
+                pass  # entering the client runs the lifespan
+        self.assertEqual(applied, [123])
+
 
 if __name__ == "__main__":
     unittest.main()
