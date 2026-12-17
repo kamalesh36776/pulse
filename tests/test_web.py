@@ -110,5 +110,37 @@ class TestWebPanel(unittest.TestCase):
             self.client.post("/api/job/9999/cancel").status_code, 404)
 
 
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class TestPanel240(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        from pulse.config import Settings
+        from pulse.web import create_app
+        self.settings = Settings(data_dir=root / "data",
+                                 library_root=root / "library")
+        self.settings.ensure_dirs()
+        (self.settings.library_root / "movies" / "Film (2024).mkv").write_bytes(b"x" * 10)
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        self.client = TestClient(create_app(self.settings), raise_server_exceptions=False)
+        self.client.post("/api/setup-admin", data={"user": "k", "password": "secret1"})
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+    def test_library_and_traversal_blocked(self):
+        d = self.client.get("/api/library", params={"path": "movies"}).json()
+        self.assertTrue(any(e["name"].startswith("Film") for e in d["entries"]))
+        bad = self.client.get("/api/library", params={"path": "../data"})
+        self.assertEqual(bad.status_code, 400)
+    def test_settings_roundtrip_and_history(self):
+        r = self.client.post("/api/settings", data={
+            "workers": 5, "speed_limit_kbps": 0, "cleanup_complete_secs": 45,
+            "cleanup_transient_secs": 5, "tg_parallel": 6})
+        self.assertEqual(r.json()["settings"]["workers"], 5)
+        self.assertEqual(self.client.get("/api/settings").json()["settings"]["tg_parallel"], 6)
+        self.client.get("/api/state")
+        self.assertIn("samples", self.client.get("/api/history").json())
+
+
 if __name__ == "__main__":
     unittest.main()
