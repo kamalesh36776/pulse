@@ -6,6 +6,13 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-17
+
+### Fixed
+- Copilot review fixes (PR #1): cancel requests preserved across
+  shutdown/restart, panel downloads routed through the job queue,
+  username validation and locked initial admin setup, with tests.
+
 ## [2.3.1] - 2026-12-17
 
 ### Fixed
