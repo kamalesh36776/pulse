@@ -94,8 +94,11 @@ class Aria2:
         return opts
 
     def set_speed_limit_kbps(self, kbps: int) -> None:
-        self.api.client.call("aria2.changeGlobalOption",
-                             {"max-overall-download-limit": f"{max(0, kbps)}K"})
+        # aria2p's Client.call takes the JSON-RPC params list; passing
+        # the options dict bare made aria2 reject the call.
+        options = {"max-overall-download-limit": f"{max(0, kbps)}K"}
+        self._retry(lambda: self.api.client.call(
+            "aria2.changeGlobalOption", [options]))
 
     def add_uris(self, urls: list[str], dest: str, out: str | None = None,
                  extra_options: dict | None = None,
