@@ -7,7 +7,9 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -202,6 +204,23 @@ class TestJobs(unittest.TestCase):
         # After completion the same magnet may be queued again
         self.assertIsNotNone(self.store.enqueue(meta, "/library/movies"))
 
+    def test_enqueue_deduplicates_across_connections(self):
+        stores = [JobStore(self.db_path) for _ in range(8)]
+        barrier = threading.Barrier(len(stores))
+        meta = {"type": "http", "url": "https://example.com/same"}
+
+        def enqueue(store):
+            barrier.wait()
+            return store.enqueue(meta, "/library/movies")
+
+        try:
+            with ThreadPoolExecutor(max_workers=len(stores)) as executor:
+                results = list(executor.map(enqueue, stores))
+            self.assertEqual(sum(job_id is not None for job_id in results), 1)
+        finally:
+            for store in stores:
+                store.close()
+
     def test_recovery_and_pending_order(self):
         a = self.store.enqueue({"type": "http", "url": "https://x/a"}, "/library/movies")
         b = self.store.enqueue({"type": "http", "url": "https://x/b"}, "/library/movies")
@@ -220,9 +239,31 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(self.store.get_state(job_id), "cancelled")
         self.assertEqual(self.store.pending(), [])
 
+    def test_pending_cancel_is_terminal_and_cannot_be_claimed(self):
+        job_id = self.store.enqueue(
+            {"type": "http", "url": "https://example.com/pending"},
+            "/library/movies",
+        )
+        self.assertIsNotNone(self.store.request_cancel(job_id))
+        self.assertEqual(self.store.get_state(job_id), "cancelled")
+        self.assertFalse(self.store.start_pending(job_id, {"type": "http"}))
+
+    def test_orphaned_cancel_requests_are_finalized(self):
+        job_id = self.store.enqueue(
+            {"type": "http", "url": "https://example.com/orphan"},
+            "/library/movies",
+        )
+        self.store.set_state(job_id, "running")
+        self.store.request_cancel(job_id)
+        self.assertEqual(self.store.finalize_cancel_requests({job_id}), 0)
+        self.assertEqual(self.store.get_state(job_id), "cancel-requested")
+        self.assertEqual(self.store.finalize_cancel_requests(), 1)
+        self.assertEqual(self.store.get_state(job_id), "cancelled")
+
     def test_request_cancel(self):
         job_id = self.store.enqueue(
             {"type": "magnet", "url": "magnet:?xt=9", "gid": "abc"}, "/library/movies")
+        self.store.set_state(job_id, "running")
         meta = self.store.request_cancel(job_id)
         self.assertEqual(meta["gid"], "abc")
         self.assertEqual(self.store.get_state(job_id), "cancel-requested")
