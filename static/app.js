@@ -347,3 +347,73 @@ async function boot() {
 bind();
 boot();
 setInterval(() => { if (!$("#app").classList.contains("hidden")) refresh(); }, 2500);
+
+// --- 2.4.0: speed chart, library browser, settings ---
+let libPath = "";
+async function drawChart() {
+  const cv = $("#speedChart"); if (!cv) return;
+  try {
+    const h = await api("/api/history");
+    const samples = h.samples || [];
+    const ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    if (!samples.length) return;
+    const max = Math.max(...samples.map(x => x.speed), 1024);
+    ctx.beginPath();
+    samples.forEach((x, i) => {
+      const px = i / Math.max(1, samples.length - 1) * (W - 10) + 5;
+      const py = H - 10 - (x.speed / max) * (H - 30);
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    });
+    ctx.strokeStyle = "#4da3ff"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#9fb3c8"; ctx.font = "12px sans-serif";
+    ctx.fillText(bytes(max) + "/s peak", 8, 14);
+    const last = samples[samples.length - 1];
+    ctx.fillText(bytes(last.speed) + "/s now", 8, 30);
+  } catch (e) { /* silent */ }
+}
+async function loadLibrary(path) {
+  libPath = path || "";
+  try {
+    const d = await api("/api/library?path=" + encodeURIComponent(libPath));
+    $("#libPath").textContent = "/" + (d.path || "");
+    $("#libList").innerHTML = d.entries.length ? d.entries.map(e =>
+      `<div class="row"><div class="row-top"><div class="name">${e.dir ? "📁" : "🎞️"} ${esc(e.name)}</div>
+       ${e.dir ? `<button data-lib="${esc(e.path)}">Open</button>` : `<span>${bytes(e.size)}</span>`}
+       </div></div>`).join("") : `<div class="empty">Empty folder.</div>`;
+  } catch (e) { toast(e.message, true); }
+}
+async function loadSettings() {
+  try {
+    const d = await api("/api/settings"); const v = d.settings || {};
+    $("#setWorkers").value = v.workers ?? 3;
+    $("#setParallel").value = v.tg_parallel ?? 4;
+    $("#setSpeed").value = v.speed_limit_kbps ?? 0;
+    $("#setCleanDone").value = v.cleanup_complete_secs ?? 30;
+    $("#setCleanTmp").value = v.cleanup_transient_secs ?? 10;
+  } catch (e) { /* silent */ }
+}
+document.addEventListener("DOMContentLoaded", () => {
+  const up = $("#libUp");
+  if (up) up.onclick = () => loadLibrary(libPath.split("/").slice(0, -1).join("/"));
+  const sv = $("#saveSettingsBtn");
+  if (sv) sv.onclick = async () => {
+    try {
+      const d = await api("/api/settings", { method: "POST", body: form({
+        workers: $("#setWorkers").value, tg_parallel: $("#setParallel").value,
+        speed_limit_kbps: $("#setSpeed").value,
+        cleanup_complete_secs: $("#setCleanDone").value,
+        cleanup_transient_secs: $("#setCleanTmp").value })});
+      toast(d.detail || "Settings saved");
+    } catch (e) { toast(e.message, true); }
+  };
+  document.body.addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-lib]");
+    if (b) loadLibrary(b.dataset.lib);
+    const nav = ev.target.closest("nav button");
+    if (nav && nav.dataset.view === "library") loadLibrary(libPath);
+    if (nav && nav.dataset.view === "settings") loadSettings();
+  });
+  setInterval(drawChart, 2500);
+});
