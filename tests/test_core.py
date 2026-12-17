@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import pathlib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -313,6 +314,34 @@ class TestFormat(unittest.TestCase):
         self.assertEqual(eta_str(3725), "1h 2m")
         self.assertIn("#7", card("✅", "Done", 7, ["row"]))
         self.assertEqual(md_escape("a`b*c"), "a'b·c")
+
+
+class TestParallelSegments(unittest.TestCase):
+    def test_plan_covers_all_chunks_no_overlap(self):
+        from pulse.downloaders import TG_CHUNK_SIZE, chunk_count, segment_plan
+        for total in (1, TG_CHUNK_SIZE, TG_CHUNK_SIZE * 10 + 5, 3 * 1024**3):
+            plan = segment_plan(total, 4)
+            flat = [i for a, b in plan for i in range(a, b)]
+            self.assertEqual(flat, list(range(chunk_count(total))))
+    def test_chunk_bytes_last_partial(self):
+        from pulse.downloaders import TG_CHUNK_SIZE, chunk_bytes
+        total = TG_CHUNK_SIZE * 2 + 7
+        self.assertEqual(chunk_bytes(2, total), 7)
+        self.assertEqual(chunk_bytes(0, total), TG_CHUNK_SIZE)
+    def test_http_options_scale(self):
+        from pulse.aria2_client import Aria2
+        self.assertEqual(Aria2.http_options_for_size(1024)["split"], "4")
+        self.assertEqual(Aria2.http_options_for_size(50 * 1024**2)["split"], "8")
+        self.assertEqual(Aria2.http_options_for_size(None)["split"], "16")
+    def test_panel_settings_validation(self):
+        import json, tempfile
+        from pulse.config import load_panel_settings
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, "web.json").write_text(json.dumps(
+                {"settings": {"workers": 99, "tg_parallel": 0}}))
+            v = load_panel_settings(pathlib.Path(d))
+            self.assertEqual(v["workers"], 8)
+            self.assertEqual(v["tg_parallel"], 1)
 
 
 if __name__ == "__main__":
