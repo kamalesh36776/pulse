@@ -6,6 +6,19 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-17
+
+### Added
+- Telegram files download in parallel segments (default 4 streams,
+  chunk-aligned, bitmap sidecar resume, legacy .part honoured).
+- aria2 HTTP tuning scaled by file size.
+- Panel: live speed chart (canvas, /api/history), library browser
+  (/api/library, traversal-safe), settings page/API (workers,
+  speed limit, cleanup timings, parallel streams) persisted in
+  web.json; speed limit applies immediately via aria2 RPC.
+- Update remains check + banner + scripts/update.sh (no unsafe
+  in-panel shell execution).
+
 ## [2.3.3] - 2026-12-17
 
 ### Fixed
