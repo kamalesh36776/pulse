@@ -378,11 +378,11 @@ class BotService:
             return
         if parsed.kind == "set_folder":
             self.current_folder = self.settings.folder_path(parsed.folder or "movies")
-            await self.reply(
+            self._delete_later(await self.reply(
                 event,
                 f"📂 **Global folder →** `{self.current_folder.name}`\n"
                 f"`{self.current_folder}`",
-            )
+            ), 15)
             return
         if parsed.kind != "download":
             return
@@ -477,12 +477,14 @@ class BotService:
         if target == "all":
             ids = list(self.active) + [item[3] for item in self.queue]
             if not ids:
-                await self.reply(event, "⚠️ Nothing active or queued.")
+                self._delete_later(
+                    await self.reply(event, "⚠️ Nothing active or queued."), 10)
                 return
             for job_id in ids:
                 await self._control_one(event, action, job_id, quiet=True)
-            await self.reply(event, f"{action.capitalize()} applied to "
-                                    f"{len(ids)} job(s).")
+            self._delete_later(await self.reply(
+                event, f"{action.capitalize()} applied to "
+                       f"{len(ids)} job(s)."), 10)
             return
         if target == "latest":
             if self.active:
@@ -490,7 +492,8 @@ class BotService:
             elif self.queue:
                 job_id = self.queue[-1][3]
             else:
-                await self.reply(event, "⚠️ Nothing active or queued.")
+                self._delete_later(
+                    await self.reply(event, "⚠️ Nothing active or queued."), 10)
                 return
         else:
             job_id = int(target)
@@ -504,8 +507,9 @@ class BotService:
         info = self.active.get(job_id)
         if info is None:
             if not quiet:
-                await self.reply(event, f"⚠️ Job `#{job_id}` is not active "
-                                        "(queued jobs start automatically).")
+                self._delete_later(await self.reply(
+                    event, f"⚠️ Job `#{job_id}` is not active "
+                           "(queued jobs start automatically)."), 10)
             return
         info["paused"] = action == "pause"
         # Persist so a bot restart keeps the job paused.
@@ -535,8 +539,9 @@ class BotService:
                 pass
         if not quiet:
             icon = "⏸" if action == "pause" else "▶️"
-            await self.reply(event, f"{icon} **Job `#{job_id}` "
-                                    f"{'paused' if action == 'pause' else 'resumed'}.**")
+            self._delete_later(await self.reply(
+                event, f"{icon} **Job `#{job_id}` "
+                       f"{'paused' if action == 'pause' else 'resumed'}.**"), 10)
 
     async def _cancel(self, event: Any, target: int, quiet: bool = False) -> None:
         info = self.active.get(target)
@@ -560,19 +565,21 @@ class BotService:
                 pass
             self.store.set_state(target, "cancelled")
             if not quiet:
-                await self.reply(event, f"❌ **Job `#{target}` cancelled.**")
+                self._delete_later(await self.reply(
+                    event, f"❌ **Job `#{target}` cancelled.**"), 10)
             return
         for item in list(self.queue):
             if item[3] == target:
                 self.queue.remove(item)
                 self.store.set_state(target, "cancelled")
                 if not quiet:
-                    await self.reply(event, f"❌ **Job `#{target}` removed from queue.**")
+                    self._delete_later(await self.reply(
+                        event, f"❌ **Job `#{target}` removed from queue.**"), 10)
                 return
         if not quiet:
-            await self.reply(
+            self._delete_later(await self.reply(
                 event, f"⚠️ Job `{target}` not found.\nUse `menu` or `status`."
-            )
+            ), 10)
 
     def _status_text(self) -> str:
         try:
