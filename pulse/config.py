@@ -88,6 +88,7 @@ class Settings:
     max_retries: int = field(default_factory=lambda: int(os.getenv("MAX_RETRIES", "3")))
     min_free_gb: int = field(default_factory=lambda: int(os.getenv("MIN_FREE_GB", "5")))
     ui_secs: float = field(default_factory=lambda: float(os.getenv("UI_SECS", "4")))
+    tg_parallel: int = field(default_factory=lambda: max(1, min(8, int(os.getenv("TG_PARALLEL", "4")))))
     default_folder: str = field(default_factory=lambda: os.getenv("LIB_DEFAULT", ""))
 
     # -- paths ---------------------------------------------------------
@@ -176,3 +177,30 @@ class Settings:
             and env.get("TG_PHONE") and env.get("TG_CHANNEL_ID")
             and self.session_ok()
         )
+
+
+PANEL_SETTINGS_DEFAULTS = {
+    "workers": 3, "speed_limit_kbps": 0,
+    "cleanup_complete_secs": 30, "cleanup_transient_secs": 10,
+    "tg_parallel": 4,
+}
+
+
+def load_panel_settings(data_dir: Path) -> dict:
+    """Panel settings from web.json (validated, defaults filled)."""
+    import json
+    out = dict(PANEL_SETTINGS_DEFAULTS)
+    try:
+        cfg = json.loads((Path(data_dir) / "web.json").read_text())
+        raw = cfg.get("settings") or {}
+    except Exception:
+        raw = {}
+    ranges = {"workers": (1, 8), "speed_limit_kbps": (0, 1_000_000),
+              "cleanup_complete_secs": (0, 3600),
+              "cleanup_transient_secs": (0, 3600), "tg_parallel": (1, 8)}
+    for key, (lo, hi) in ranges.items():
+        try:
+            out[key] = max(lo, min(hi, int(raw[key])))
+        except Exception:
+            pass
+    return out
