@@ -351,6 +351,9 @@ setInterval(() => { if (!$("#app").classList.contains("hidden")) refresh(); }, 2
 // --- 2.4.0: speed chart, library browser, settings ---
 let libPath = "";
 async function drawChart() {
+  // Logged out, /api/history 401s and api() re-renders the login
+  // gate, wiping whatever the user has typed. Only poll authed.
+  if ($("#app").classList.contains("hidden")) return;
   const cv = $("#speedChart"); if (!cv) return;
   try {
     const h = await api("/api/history");
