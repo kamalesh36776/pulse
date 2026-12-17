@@ -6,6 +6,14 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-17
+
+### Changed
+- Channel stays clean: only active download cards remain.
+  Complete cards auto-delete after 30s, cancelled/failed/skipped
+  after 10s, queued confirmations after 15s, help/menu after 60s,
+  status after 30s.
+
 ## [2.2.9] - 2026-12-17
 
 ### Fixed
