@@ -53,6 +53,78 @@ def chunk_bytes(index: int, total: int, chunk: int = TG_CHUNK_SIZE) -> int:
     return max(0, min(chunk, total - index * chunk))
 
 
+def _doc_identity(document: Any) -> dict[str, str]:
+    """Stable identity of a Telegram document, for sidecar validation.
+
+    Stored in new sidecars; old sidecars without it are still honoured
+    (resume compat) as long as the .part checks below pass.
+    """
+    identity = {}
+    for key, attr in (("doc_id", "id"), ("doc_access_hash", "access_hash")):
+        value = getattr(document, attr, None)
+        if value is not None:
+            identity[key] = str(value)
+    return identity
+
+
+def load_sidecar_bitmap(part: Path, sidecar: Path, total: int,
+                        n_chunks: int,
+                        identity: dict[str, str] | None = None,
+                        ) -> list[bool] | None:
+    """Return the saved chunk bitmap, or None if it cannot be trusted.
+
+    The bitmap is only honoured when the .part file actually exists
+    with exactly ``total`` bytes (it is ftruncated to that size before
+    segments run): a missing/short .part with a trusted bitmap would
+    skip chunks and produce a zero-holed file that passes the final
+    size check. A stored document identity, when present, must match.
+    """
+    try:
+        saved = json.loads(sidecar.read_text())
+    except Exception:
+        return None
+    if saved.get("total") != total or len(saved.get("done", [])) != n_chunks:
+        return None
+    for key, value in (identity or {}).items():
+        if key in saved and str(saved[key]) != str(value):
+            return None
+    try:
+        if part.stat().st_size != total:
+            return None
+    except OSError:
+        return None
+    return [bool(x) for x in saved["done"]]
+
+
+def write_sidecar_atomic(sidecar: Path, total: int, done: list[bool],
+                         identity: dict[str, str] | None = None) -> None:
+    """Write the bitmap sidecar via tmp+replace (no torn JSON on crash)."""
+    payload = {"total": total, "done": done, **(identity or {})}
+    tmp = sidecar.with_name(sidecar.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(payload))
+        os.replace(tmp, sidecar)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+async def _run_segments(segment: Callable[[int, int], Awaitable[None]],
+                        plan: list[tuple[int, int]]) -> None:
+    """Run segment coroutines; on any error/cancel, cancel and await
+    every sibling before propagating, so no orphan segment keeps
+    writing to the fd (or racing the sidecar) after the caller has
+    closed/saved them."""
+    tasks = [asyncio.create_task(segment(first, last)) for first, last in plan]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 @dataclass
 class JobContext:
     """Everything a downloader needs, injected by the bot service."""
@@ -495,14 +567,22 @@ async def file_dl(ctx: JobContext) -> None:
         workers = 1
     n_chunks = chunk_count(total) if total else 0
     sidecar = part.with_name(part.name + ".json")
+    identity = _doc_identity(event.document)
     done: list[bool] = [False] * n_chunks
     if total and sidecar.exists():
-        try:
-            saved = json.loads(sidecar.read_text())
-            if saved.get("total") == total and len(saved.get("done", [])) == n_chunks:
-                done = [bool(x) for x in saved["done"]]
-        except Exception:
-            pass
+        saved_done = load_sidecar_bitmap(part, sidecar, total, n_chunks,
+                                         identity)
+        if saved_done is not None:
+            done = saved_done
+        else:
+            # Untrusted bitmap (missing/wrong-size .part, wrong
+            # document, torn JSON): discard it and start the bitmap
+            # fresh rather than skipping chunks into a holed file.
+            # No legacy fallback here — a segmented .part is not a
+            # trustworthy contiguous prefix.
+            log.warning("Job #%s: discarding untrusted sidecar %s",
+                        ctx.job_id, sidecar.name)
+            sidecar.unlink(missing_ok=True)
     elif total and part.exists() and part.stat().st_size > 0:
         legacy = min(part.stat().st_size // TG_CHUNK_SIZE, n_chunks)
         done = [i < legacy for i in range(n_chunks)]
@@ -523,7 +603,7 @@ async def file_dl(ctx: JobContext) -> None:
 
     def save_sidecar() -> None:
         try:
-            sidecar.write_text(json.dumps({"total": total, "done": done}))
+            write_sidecar_atomic(sidecar, total, done, identity)
         except OSError:
             pass
 
@@ -566,7 +646,15 @@ async def file_dl(ctx: JobContext) -> None:
                     if ctx.cancelled():
                         raise asyncio.CancelledError()
                 expect = chunk_bytes(idx, total)
-                os.pwrite(fd, chunk[:expect], idx * TG_CHUNK_SIZE)
+                if len(chunk) != expect:
+                    raise RuntimeError(
+                        f"Telegram chunk {idx}: got {len(chunk)} of "
+                        f"{expect} bytes")
+                written = os.pwrite(fd, chunk, idx * TG_CHUNK_SIZE)
+                if written != expect:
+                    raise RuntimeError(
+                        f"Short write on chunk {idx}: {written} of "
+                        f"{expect} bytes")
                 if not done[idx]:
                     done[idx] = True
                     current += expect
@@ -581,7 +669,7 @@ async def file_dl(ctx: JobContext) -> None:
     try:
         if total:
             plan = segment_plan(total, workers)
-            await asyncio.gather(*(segment(a, b) for a, b in plan))
+            await _run_segments(segment, plan)
             if not all(done):
                 raise RuntimeError("Download incomplete: missing chunks")
         else:  # unknown size: sequential fallback
@@ -589,7 +677,10 @@ async def file_dl(ctx: JobContext) -> None:
                     event.document, request_size=TG_CHUNK_SIZE):
                 if ctx.cancelled():
                     raise asyncio.CancelledError()
-                os.pwrite(fd, chunk, current)
+                written = os.pwrite(fd, chunk, current)
+                if written != len(chunk):
+                    raise RuntimeError(
+                        f"Short write: {written} of {len(chunk)} bytes")
                 current += len(chunk)
                 total = current
     except asyncio.CancelledError:
