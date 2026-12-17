@@ -6,6 +6,29 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-17
+
+### Fixed
+- Segmented Telegram download: a failing/cancelled segment no
+  longer orphans its siblings — all segment tasks are cancelled and
+  awaited before the .part fd is closed or the sidecar saved.
+- Sidecar bitmap is only trusted when the .part exists with exactly
+  the expected size (and, for new sidecars, the same document
+  id/access hash); otherwise it is discarded instead of producing a
+  zero-holed file that passed the size check. Legacy sidecars
+  without document identity still resume. Sidecar writes are atomic
+  (tmp + replace).
+- Short Telegram chunks and short pwrites now raise instead of
+  being marked done in the bitmap.
+- Inline Pause button flips to Resume (and back) immediately via a
+  markup-only card edit on pause/resume, including after a restart.
+- Panel speed limit: aria2 RPC params are now passed as a list, so
+  `aria2.changeGlobalOption` actually applies; the saved limit is
+  reapplied at panel startup, and failures surface the real error
+  instead of "applies when aria2 is up".
+- Panel speed chart no longer polls while logged out, which was
+  re-rendering (and wiping) the login form every 2.5s.
+
 ## [2.4.0] - 2026-12-17
 
 ### Added
