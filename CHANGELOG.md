@@ -6,6 +6,13 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.2.9] - 2026-12-17
+
+### Fixed
+- Update checker works against kamalesh36776/pulse (now public with
+  releases): default repo wired in compose, optional
+  PULSE_GITHUB_TOKEN for private repos, clear 404 message.
+
 ## [2.2.8] - 2026-12-17
 
 ### Fixed
