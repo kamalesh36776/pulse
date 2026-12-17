@@ -119,6 +119,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ok, detail = smb.start(smb_cfg, LAN_HOST)
             if not ok:
                 log.warning("SMB autostart failed: %s", detail)
+        # aria2 starts (entrypoint) with no limit; reapply the saved
+        # panel limit before the bot resumes any downloads.
+        try:
+            kbps = load_panel_settings(settings.data_dir)["speed_limit_kbps"]
+            Aria2(settings.aria2_host, settings.aria2_port,
+                  settings.env_values().get("ARIA2_SECRET", "")
+                  ).set_speed_limit_kbps(kbps)
+            log.info("Reapplied saved aria2 speed limit: %s KB/s", kbps)
+        except Exception as exc:
+            log.warning("Could not reapply saved aria2 speed limit: %s", exc)
         if settings.configured():
             log.info("Bot autostart: %s", bot.start())
         yield
@@ -681,8 +691,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             aria().set_speed_limit_kbps(cfg["settings"]["speed_limit_kbps"])
             applied.append("aria2 speed limit applied now")
-        except Exception:
-            applied.append("aria2 speed limit applies when aria2 is up")
+        except Exception as exc:
+            log.warning("Applying aria2 speed limit failed: %s", exc)
+            applied.append(f"aria2 speed limit NOT applied: {exc}")
         applied.append("workers/cleanup/parallel apply on next bot start/job")
         return {"ok": True, "settings": cfg["settings"],
                 "detail": "; ".join(applied)}
