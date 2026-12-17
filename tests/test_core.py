@@ -347,3 +347,31 @@ class TestNetguardAndUpdates(unittest.TestCase):
             result = updates.check_for_update(force=True)
         self.assertFalse(result["update_available"])
         self.assertIn("private", result["detail"])
+
+
+class TestJobContextDeleteLater(unittest.TestCase):
+    """Regression: 2.3.0 passed delete_later= into JobContext, which had
+    no such field — every job died with TypeError before starting."""
+
+    def _ctx(self, **extra):
+        from pulse.downloaders import JobContext
+
+        async def reply(*a, **k):
+            return None
+
+        async def edit(*a, **k):
+            return None
+
+        return JobContext(
+            job_id=1, event=None, dest="/tmp", meta={}, settings=None,
+            store=None, aria=None, tg=None, active={}, reply=reply,
+            edit=edit, **extra)
+
+    def test_accepts_injected_delete_later(self):
+        seen = []
+        ctx = self._ctx(delete_later=lambda msg, delay: seen.append((msg, delay)))
+        ctx.delete_later("card", 10)
+        self.assertEqual(seen, [("card", 10)])
+
+    def test_default_delete_later_is_noop(self):
+        self._ctx().delete_later("card", 30)  # must not raise
