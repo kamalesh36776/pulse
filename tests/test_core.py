@@ -209,6 +209,17 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(self.store.recover_running(), 1)
         self.assertEqual([j["id"] for j in self.store.pending()], [a, b])
 
+    def test_recovery_finalizes_requested_cancellation(self):
+        job_id = self.store.enqueue(
+            {"type": "magnet", "url": "magnet:?xt=cancel"},
+            "/library/movies",
+        )
+        self.store.set_state(job_id, "running")
+        self.assertIsNotNone(self.store.request_cancel(job_id))
+        self.assertEqual(self.store.recover_running(), 1)
+        self.assertEqual(self.store.get_state(job_id), "cancelled")
+        self.assertEqual(self.store.pending(), [])
+
     def test_request_cancel(self):
         job_id = self.store.enqueue(
             {"type": "magnet", "url": "magnet:?xt=9", "gid": "abc"}, "/library/movies")

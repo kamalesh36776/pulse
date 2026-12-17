@@ -79,6 +79,7 @@ class BotService:
         self.current_folder: Path = settings.initial_folder()
         self.queue: deque[tuple[Any, str, dict, int]] = deque()
         self.active: dict[int, dict] = {}
+        self._known_pending_ids: set[int] = set()
         self._queue_event = asyncio.Event()
         self._last_edit: dict[int, float] = {}
         self._stopping = False
@@ -274,6 +275,7 @@ class BotService:
         if job_id is None:
             return False
         item = (event, str(dest), meta, job_id)
+        self._known_pending_ids.add(job_id)
         if priority:
             self.queue.appendleft(item)
         else:
@@ -281,10 +283,28 @@ class BotService:
         self._queue_event.set()
         return True
 
+    def _recover_pending_added_after_startup(self) -> None:
+        """Pick up jobs queued by the web panel while the bot is running."""
+        for job in self.store.pending():
+            job_id = job["id"]
+            if job_id in self._known_pending_ids:
+                continue
+            if job["type"] not in DOWNLOADERS:
+                log.warning("Skipping pending job #%s of unknown type %r",
+                            job_id, job["type"])
+                continue
+            self._known_pending_ids.add(job_id)
+            self.queue.append((None, job["dest"], job["meta"], job_id))
+            log.info("Queued pending job #%s added from panel", job_id)
+        if self.queue:
+            self._queue_event.set()
+
     async def _worker(self, worker_no: int) -> None:
         while not self._stopping:
+            self._recover_pending_added_after_startup()
             if not self.queue:
                 self._queue_event.clear()
+                self._recover_pending_added_after_startup()
                 try:
                     await asyncio.wait_for(self._queue_event.wait(), timeout=1.0)
                 except TimeoutError:
@@ -331,7 +351,8 @@ class BotService:
                 await downloader(ctx)
                 return
             except asyncio.CancelledError:
-                if self._stopping:
+                current_state = self.store.get_state(job_id)
+                if self._stopping and current_state != "cancel-requested":
                     # Leave it recoverable: restart re-queues pending jobs.
                     self.store.set_state(job_id, "pending")
                 else:
@@ -657,6 +678,7 @@ class BotService:
         for job in pending:
             if job["type"] in DOWNLOADERS:
                 self.queue.append((None, job["dest"], job["meta"], job["id"]))
+                self._known_pending_ids.add(job["id"])
             else:
                 log.warning("Skipping pending job #%s of unknown type %r",
                             job["id"], job["type"])
