@@ -29,7 +29,8 @@ from . import __version__
 from . import jellyfin as jellyfin_mod
 from .aria2_client import Aria2
 from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
-from .config import LIBRARY_FOLDERS, Settings, secure_permissions
+from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
+                     load_panel_settings, secure_permissions)
 from .jobs import JobStore
 from .netguard import ip_allowed
 from .smb import SmbManager, sanitise_name
@@ -107,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     smb = SmbManager(settings.data_dir, settings.library_root)
     bot = BotProcess(settings)
     pending_tg: dict[str, Any] = {}
+    speed_history: deque = deque(maxlen=120)  # (ts, bytes/s) samples
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -290,6 +292,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log_tail = "\n".join(
                 settings.bot_log.read_text(errors="replace").splitlines()[-50:]
             )
+        total_speed = sum(d["speed"] for d in aria_downloads) + sum(
+            (j.get("speed") or 0) for j in jobs if j.get("state") == "running")
+        speed_history.append({"t": int(time.time()), "speed": total_speed})
         smb_cfg = web_config.load().get("smb") or {}
         share = smb_cfg.get("share") or "library"
         return {
@@ -615,6 +620,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return {"ok": True}
+
+
+    @app.get("/api/history")
+    def history(req: Request):
+        if not authed_user(req):
+            return deny()
+        return {"ok": True, "samples": list(speed_history)}
+
+    @app.get("/api/library")
+    def library_browse(req: Request, path: str = ""):
+        if not authed_user(req):
+            return deny()
+        root = settings.library_root.resolve()
+        target = (root / path).resolve()
+        if target != root and root not in target.parents:
+            return JSONResponse({"ok": False, "error": "bad path"}, status_code=400)
+        if not target.is_dir():
+            return JSONResponse({"ok": False, "error": "not a folder"}, status_code=404)
+        entries = []
+        for child in sorted(target.iterdir(),
+                            key=lambda c: (not c.is_dir(), c.name.lower()))[:500]:
+            try:
+                st = child.stat()
+            except OSError:
+                continue
+            entries.append({
+                "name": child.name, "dir": child.is_dir(),
+                "size": 0 if child.is_dir() else st.st_size,
+                "mtime": int(st.st_mtime),
+                "path": str(child.relative_to(root)),
+            })
+        return {"ok": True, "path": str(target.relative_to(root))
+                if target != root else "", "entries": entries}
+
+    @app.get("/api/settings")
+    def get_settings(req: Request):
+        if not authed_user(req):
+            return deny()
+        return {"ok": True, "settings": load_panel_settings(settings.data_dir)}
+
+    @app.post("/api/settings")
+    def save_settings(req: Request, workers: int = Form(3),
+                      speed_limit_kbps: int = Form(0),
+                      cleanup_complete_secs: int = Form(30),
+                      cleanup_transient_secs: int = Form(10),
+                      tg_parallel: int = Form(4)):
+        if not authed_user(req):
+            return deny()
+        cfg = web_config.load()
+        cfg["settings"] = {
+            "workers": max(1, min(8, workers)),
+            "speed_limit_kbps": max(0, speed_limit_kbps),
+            "cleanup_complete_secs": max(0, min(3600, cleanup_complete_secs)),
+            "cleanup_transient_secs": max(0, min(3600, cleanup_transient_secs)),
+            "tg_parallel": max(1, min(8, tg_parallel)),
+        }
+        web_config.save(cfg)
+        applied = []
+        try:
+            aria().set_speed_limit_kbps(cfg["settings"]["speed_limit_kbps"])
+            applied.append("aria2 speed limit applied now")
+        except Exception:
+            applied.append("aria2 speed limit applies when aria2 is up")
+        applied.append("workers/cleanup/parallel apply on next bot start/job")
+        return {"ok": True, "settings": cfg["settings"],
+                "detail": "; ".join(applied)}
 
     app.state.settings = settings
     app.state.bot = bot
