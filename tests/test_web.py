@@ -86,6 +86,22 @@ class TestWebPanel(unittest.TestCase):
         job_id = resp.json()["job_id"]
         state = self.client.get("/api/state").json()
         self.assertTrue(any(job["id"] == job_id for job in state["jobs"]))
+        duplicate = self.client.post("/api/add", data={
+            "url": "https://example.com/a.mkv", "folder": "movies"})
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("already active", duplicate.json()["error"])
+
+    def test_cancel_pending_job_finalizes_immediately(self):
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+        added = self.client.post("/api/add", data={
+            "url": "https://example.com/cancel.mkv", "folder": "movies"})
+        job_id = added.json()["job_id"]
+        cancelled = self.client.post(f"/api/job/{job_id}/cancel")
+        self.assertEqual(cancelled.status_code, 200)
+        jobs = self.client.get("/api/state").json()["jobs"]
+        job = next(item for item in jobs if item["id"] == job_id)
+        self.assertEqual(job["state"], "cancelled")
 
     def test_cancel_missing_job_404(self):
         self.client.post("/api/setup-admin",

@@ -84,22 +84,40 @@ class JobStore:
         """
         ident = job_identity(meta)
         with self._lock:
-            for row_id, raw_meta in self._db.execute(
-                "SELECT id, meta FROM jobs WHERE state IN ('pending','running','cancel-requested')"
-            ):
-                try:
-                    existing = json.loads(raw_meta) if raw_meta else {}
-                except (TypeError, json.JSONDecodeError):
-                    continue
-                if isinstance(existing, dict) and job_identity(existing) == ident:
-                    log.info("Duplicate job ignored (matches #%s)", row_id)
-                    return None
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                for row_id, raw_meta in self._db.execute(
+                    "SELECT id, meta FROM jobs "
+                    "WHERE state IN ('pending','running','cancel-requested')"
+                ):
+                    try:
+                        existing = json.loads(raw_meta) if raw_meta else {}
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(existing, dict) and job_identity(existing) == ident:
+                        self._db.commit()
+                        log.info("Duplicate job ignored (matches #%s)", row_id)
+                        return None
+                cur = self._db.execute(
+                    "INSERT INTO jobs(type,state,dest,meta) VALUES(?,?,?,?)",
+                    (meta["type"], "pending", dest, json.dumps(meta, sort_keys=True)),
+                )
+                self._db.commit()
+                return int(cur.lastrowid)
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def start_pending(self, job_id: int, meta: dict[str, Any]) -> bool:
+        """Atomically claim a pending job, leaving cancellation requests intact."""
+        with self._lock:
             cur = self._db.execute(
-                "INSERT INTO jobs(type,state,dest,meta) VALUES(?,?,?,?)",
-                (meta["type"], "pending", dest, json.dumps(meta, sort_keys=True)),
+                "UPDATE jobs SET state='running', meta=? "
+                "WHERE id=? AND state='pending'",
+                (json.dumps(meta), job_id),
             )
             self._db.commit()
-            return int(cur.lastrowid)
+            return cur.rowcount == 1
 
     def set_state(self, job_id: int, state: str, meta: dict[str, Any] | None = None) -> None:
         with self._lock:
@@ -139,20 +157,45 @@ class JobStore:
         """Mark an active job cancel-requested. Returns its meta, or None
         when the job does not exist / is already finished."""
         with self._lock:
-            row = self._db.execute(
-                "SELECT state, meta FROM jobs WHERE id=?", (job_id,)
-            ).fetchone()
-            if not row or row[0] not in ACTIVE_STATES:
-                return None
-            self._db.execute(
-                "UPDATE jobs SET state='cancel-requested' WHERE id=?", (job_id,)
-            )
-            self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT state, meta FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if not row or row[0] not in ACTIVE_STATES:
+                    self._db.rollback()
+                    return None
+                new_state = "cancelled" if row[0] == "pending" else "cancel-requested"
+                self._db.execute(
+                    "UPDATE jobs SET state=? WHERE id=?", (new_state, job_id)
+                )
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
         try:
             meta = json.loads(row[1]) if row[1] else {}
         except json.JSONDecodeError:
             meta = {}
         return meta if isinstance(meta, dict) else {}
+
+    def finalize_cancel_requests(self, exclude_ids: set[int] | None = None) -> int:
+        """Finalize orphaned cancellation requests without touching active jobs."""
+        ids = sorted(exclude_ids or ())
+        with self._lock:
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                cur = self._db.execute(
+                    f"UPDATE jobs SET state='cancelled' "
+                    f"WHERE state='cancel-requested' AND id NOT IN ({placeholders})",
+                    ids,
+                )
+            else:
+                cur = self._db.execute(
+                    "UPDATE jobs SET state='cancelled' WHERE state='cancel-requested'"
+                )
+            self._db.commit()
+            return cur.rowcount
 
     # -- reads ---------------------------------------------------------
     def get_state(self, job_id: int) -> str | None:

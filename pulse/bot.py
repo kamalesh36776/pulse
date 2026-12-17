@@ -301,9 +301,13 @@ class BotService:
 
     async def _worker(self, worker_no: int) -> None:
         while not self._stopping:
+            if worker_no == 0:
+                self.store.finalize_cancel_requests(set(self.active))
             self._recover_pending_added_after_startup()
             if not self.queue:
                 self._queue_event.clear()
+                if worker_no == 0:
+                    self.store.finalize_cancel_requests(set(self.active))
                 self._recover_pending_added_after_startup()
                 try:
                     await asyncio.wait_for(self._queue_event.wait(), timeout=1.0)
@@ -344,10 +348,13 @@ class BotService:
             tg=self.tg, active=self.active, reply=self.reply, edit=self.edit, delete_later=self._delete_later,
             env=self.env,
         )
+        if not self.store.start_pending(job_id, meta):
+            return
         for attempt in range(1, self.settings.max_retries + 1):
             try:
+                if ctx.cancelled():
+                    raise asyncio.CancelledError()
                 check_disk(dest, self.settings.min_free_gb)
-                self.store.set_state(job_id, "running", meta)
                 await downloader(ctx)
                 return
             except asyncio.CancelledError:
@@ -359,6 +366,9 @@ class BotService:
                     self.store.set_state(job_id, "cancelled")
                 raise
             except Exception as exc:
+                if ctx.cancelled():
+                    self.store.set_state(job_id, "cancelled")
+                    raise asyncio.CancelledError() from exc
                 log.warning("Job #%s attempt %s/%s: %s",
                             job_id, attempt, self.settings.max_retries, exc)
                 if attempt < self.settings.max_retries:
