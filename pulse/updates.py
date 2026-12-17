@@ -48,13 +48,33 @@ def check_for_update(repo: str | None = None, force: bool = False) -> dict:
             and _CACHE["repo"] == repo and now - _CACHE["at"] < CACHE_TTL):
         return _CACHE["result"]
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    request = urllib.request.Request(url, headers={
+    headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"pulse/{__version__}",
-    })
+    }
+    # A private repo needs auth: unauthenticated, GitHub answers 404 for
+    # both the repo and its releases. The token (fine-grained, read-only
+    # Contents on this one repo) lives only in the server's .env and is
+    # sent only to api.github.com, the hardcoded host above.
+    token = (os.getenv("PULSE_GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=6) as resp:
             data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        log.info("Update check failed: HTTP %s", exc.code)
+        if exc.code == 404:
+            detail = (
+                "No release found — the repo is private without a "
+                "PULSE_GITHUB_TOKEN, or it has no GitHub Release yet"
+            )
+        elif exc.code in (401, 403):
+            detail = "GitHub rejected the update-check token (expired or no access to this repo)"
+        else:
+            detail = f"Update check unavailable: HTTP {exc.code}"
+        return {**base, "detail": detail}
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         log.info("Update check failed (offline?): %s", exc)
         return {**base, "detail": f"Update check unavailable: {exc}"}
