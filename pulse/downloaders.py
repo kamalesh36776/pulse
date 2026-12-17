@@ -184,6 +184,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                     f"📦 `{human_size(current.total_length)}`",
                     f"📂 `{dest_name}`",
                 ]), force=True)
+                ctx.delete_later(msg, 30)
                 ctx.refresh_jellyfin()
                 return
 
@@ -392,6 +393,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
             await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
                 f"📂 `{dest_name}`",
             ]), force=True)
+            ctx.delete_later(msg, 30)
             ctx.refresh_jellyfin()
         else:
             raise RuntimeError(
@@ -411,6 +413,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
             f"📂 `{dest_name}`", "🧹 Partial files cleared.",
         ]), force=True)
+        ctx.delete_later(msg, 10)
         raise
 
 
@@ -441,9 +444,10 @@ async def file_dl(ctx: JobContext) -> None:
 
     if final.exists() and total and final.stat().st_size == total:
         ctx.store.set_state(ctx.job_id, "done")
-        await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
+        skip_msg = await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
             f"📄 `{md_escape(name)}`", "File already exists with correct size.",
         ]))
+        ctx.delete_later(skip_msg, 10)
         ctx.refresh_jellyfin()
         return
 
@@ -509,6 +513,7 @@ async def file_dl(ctx: JobContext) -> None:
             "🧹 Partial file cleared." if ctx.user_cancelled()
             else f"⏸ Saved `{human_size(current)}` — resumes after restart.",
         ]), force=True)
+        ctx.delete_later(msg, 10)
         raise
     except Exception as exc:
         os.close(fd)
@@ -535,6 +540,7 @@ async def file_dl(ctx: JobContext) -> None:
         f"📄 `{md_escape(name)}`", f"📦 `{human_size(total)}`",
         f"⚡ avg `{human_size(speed)}/s`", f"📂 `{Path(ctx.dest).name}`",
     ]), force=True)
+    ctx.delete_later(msg, 30)
     ctx.refresh_jellyfin()
 
 
