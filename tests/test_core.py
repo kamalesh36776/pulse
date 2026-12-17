@@ -300,3 +300,50 @@ class TestNetguardAndUpdates(unittest.TestCase):
         result = check_for_update()
         self.assertFalse(result["update_available"])
         self.assertIn("not configured", result["detail"])
+
+    def test_update_check_private_repo_token_and_404(self):
+        import io
+        import json
+        import os
+        import urllib.error
+        from unittest import mock
+
+        import pulse.updates as updates
+
+        updates._CACHE.update(at=0.0, repo=None, result=None)
+        seen = {}
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_open(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["auth"] = request.get_header("Authorization")
+            return Resp(json.dumps({"tag_name": "v99.0.0", "html_url": "x"}).encode())
+
+        with mock.patch.dict(
+            os.environ,
+            {"PULSE_GITHUB_REPO": "owner/pulse", "PULSE_GITHUB_TOKEN": "test-token"},
+        ), mock.patch.object(updates.urllib.request, "urlopen", fake_open):
+            result = updates.check_for_update(force=True)
+        self.assertEqual(seen["auth"], "Bearer test-token")
+        self.assertTrue(seen["url"].startswith("https://api.github.com/"))
+        self.assertTrue(result["update_available"])
+        self.assertNotIn("test-token", json.dumps(result))
+
+        updates._CACHE.update(at=0.0, repo=None, result=None)
+
+        def not_found(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)
+
+        with mock.patch.dict(
+            os.environ, {"PULSE_GITHUB_REPO": "owner/pulse"}, clear=False
+        ), mock.patch.object(updates.urllib.request, "urlopen", not_found):
+            os.environ.pop("PULSE_GITHUB_TOKEN", None)
+            result = updates.check_for_update(force=True)
+        self.assertFalse(result["update_available"])
+        self.assertIn("private", result["detail"])
