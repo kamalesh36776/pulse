@@ -61,13 +61,20 @@ class JobStore:
 
     # -- recovery ------------------------------------------------------
     def recover_running(self) -> int:
-        """Reset interrupted ``running`` jobs to ``pending``. Returns count."""
+        """Recover jobs interrupted during a process restart.
+
+        Running jobs are re-queued. A cancel requested before shutdown is
+        finalized instead of being re-queued or left permanently stuck.
+        """
         with self._lock:
-            cur = self._db.execute(
+            running = self._db.execute(
                 "UPDATE jobs SET state='pending' WHERE state='running'"
             )
+            cancelled = self._db.execute(
+                "UPDATE jobs SET state='cancelled' WHERE state='cancel-requested'"
+            )
             self._db.commit()
-            return cur.rowcount
+            return running.rowcount + cancelled.rowcount
 
     # -- writes --------------------------------------------------------
     def enqueue(self, meta: dict[str, Any], dest: str) -> int | None:

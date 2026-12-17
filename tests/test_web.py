@@ -61,6 +61,12 @@ class TestWebPanel(unittest.TestCase):
             "/api/login", data={"user": "kamal", "password": "secret1"})
         self.assertEqual(resp.status_code, 200)
 
+    def test_setup_requires_username(self):
+        resp = self.client.post(
+            "/api/setup-admin", data={"user": "  ", "password": "secret1"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "Username is required")
+
     def test_add_validates_folder_and_url(self):
         self.client.post("/api/setup-admin",
                          data={"user": "k", "password": "secret1"})
@@ -70,6 +76,16 @@ class TestWebPanel(unittest.TestCase):
         resp = self.client.post("/api/add", data={
             "url": "ftp://example.com/a", "folder": "movies"})
         self.assertEqual(resp.status_code, 400)
+
+    def test_add_queues_job_in_store(self):
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+        resp = self.client.post("/api/add", data={
+            "url": "https://example.com/a.mkv", "folder": "movies"})
+        self.assertEqual(resp.status_code, 200)
+        job_id = resp.json()["job_id"]
+        state = self.client.get("/api/state").json()
+        self.assertTrue(any(job["id"] == job_id for job in state["jobs"]))
 
     def test_cancel_missing_job_404(self):
         self.client.post("/api/setup-admin",

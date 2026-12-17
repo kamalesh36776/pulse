@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -42,6 +43,7 @@ LAN_HOST = os.getenv("PANEL_LAN_HOST", "192.168.1.17")
 
 # Simple login throttle: max 10 failures per IP per 5 minutes.
 _login_failures: dict[str, deque] = defaultdict(deque)
+_setup_lock = threading.Lock()
 
 
 class BotProcess:
@@ -209,18 +211,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/setup-admin")
     def setup_admin(user: str = Form(...), password: str = Form(...)):
-        cfg = web_config.load()
-        if cfg.get("user"):
-            return JSONResponse({"ok": False, "error": "Admin already exists"},
-                                status_code=400)
+        clean_user = user.strip()
+        if not clean_user:
+            return JSONResponse(
+                {"ok": False, "error": "Username is required"}, status_code=400
+            )
+        if len(clean_user) > 64:
+            return JSONResponse(
+                {"ok": False, "error": "Username is too long"}, status_code=400
+            )
         if len(password) < 6:
             return JSONResponse(
                 {"ok": False, "error": "Password min 6 characters"}, status_code=400
             )
-        cfg["user"] = user.strip()
-        cfg["password"] = hash_password(password)
-        web_config.save(cfg)
-        return set_session(JSONResponse({"ok": True}), cfg["user"])
+        with _setup_lock:
+            cfg = web_config.load()
+            if cfg.get("user"):
+                return JSONResponse({"ok": False, "error": "Admin already exists"},
+                                    status_code=400)
+            cfg["user"] = clean_user
+            cfg["password"] = hash_password(password)
+            web_config.save(cfg)
+            return set_session(JSONResponse({"ok": True}), cfg["user"])
 
     @app.post("/api/login")
     def login(req: Request, user: str = Form(...), password: str = Form(...)):
@@ -525,7 +537,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/add")
     def add_download(req: Request, url: str = Form(...),
                      folder: str = Form("movies")):
-        """Queue a magnet/HTTP link directly in aria2 (panel shortcut)."""
+        """Queue a magnet/HTTP link through the Pulse job system."""
         if not authed_user(req):
             return deny()
         url = url.strip()
@@ -534,20 +546,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 status_code=400)
         dest = settings.folder_path(folder)
         dest.mkdir(parents=True, exist_ok=True)
+        kind = (
+            "magnet" if url.startswith("magnet:")
+            else "http" if url.startswith(("http://", "https://"))
+            else None
+        )
+        if kind is None:
+            return JSONResponse(
+                {"ok": False, "error": "Need a magnet: or http(s) URL"},
+                status_code=400,
+            )
+        store = jobs_store()
+        if store is None:
+            store = JobStore(settings.jobs_db)
         try:
-            client = aria()
-            if url.startswith("magnet:"):
-                client.add_magnet(url, str(dest))
-            elif url.startswith(("http://", "https://")):
-                client.add_uris([url], str(dest))
-            else:
-                return JSONResponse(
-                    {"ok": False, "error": "Need a magnet: or http(s) URL"},
-                    status_code=400,
-                )
+            meta = {"type": kind, "url": url, "chat_id": 0, "msg_id": 0}
+            job_id = store.enqueue(meta, str(dest))
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        return {"ok": True, "detail": f"Queued into {folder}"}
+        finally:
+            store.close()
+        if job_id is None:
+            return JSONResponse(
+                {"ok": False, "error": "This download is already active"},
+                status_code=400,
+            )
+        return {"ok": True, "job_id": job_id,
+                "detail": f"Queued job #{job_id} into {folder}"}
 
     @app.post("/api/job/{job_id}/cancel")
     def cancel_job(req: Request, job_id: int):
