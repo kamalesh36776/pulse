@@ -6,6 +6,16 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-17
+
+### Fixed
+- Critical: 2.3.0 passed `delete_later=` into `JobContext`, which had
+  no such field, so every job died with `TypeError` before starting.
+  Field added (no-op default) with regression tests.
+- Remaining transient messages now auto-delete too: aria2
+  torrent/HTTP user-cancelled cards, recovery-failed cards, and
+  pause/resume/cancel/folder confirmations. Only active cards stay.
+
 ## [2.3.0] - 2026-12-17
 
 ### Changed
