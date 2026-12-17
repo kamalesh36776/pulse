@@ -80,6 +80,10 @@ class BotService:
         self.queue: deque[tuple[Any, str, dict, int]] = deque()
         self.active: dict[int, dict] = {}
         self._known_pending_ids: set[int] = set()
+        # Latest card per job, so pause/resume can flip its inline
+        # button even when no progress edit is coming (a paused
+        # Telegram download emits none).
+        self._cards: dict[int, tuple[Any, str]] = {}
         self._queue_event = asyncio.Event()
         self._last_edit: dict[int, float] = {}
         self._stopping = False
@@ -183,6 +187,15 @@ class BotService:
         await self._bot_api("answerCallbackQuery", {
             "callback_query_id": query["id"],
             "text": f"{action.capitalize()}…"})
+        # Seed the card registry from the tapped message itself, so
+        # the button flip works even after a bot restart.
+        message = query.get("message") or {}
+        if target != "all" and message.get("message_id"):
+            chat_id = (message.get("chat") or {}).get("id",
+                                                      self.channel_ids[0])
+            self._cards[int(target)] = (
+                _BotApiMessage(self, chat_id, message["message_id"]),
+                message.get("text") or f"#{target}")
         if target == "all":
             ids = list(self.active) + [item[3] for item in self.queue]
             for job_id in ids:
@@ -191,7 +204,51 @@ class BotService:
             await self._control_one(None, action, int(target), quiet=True)
 
     # -- Telegram messaging with flood-wait handling --------------------
+    def _remember_card(self, msg: Any, text: str) -> None:
+        import re
+        if msg is None:
+            return
+        # Card header only (format.card), so status/menu/error
+        # messages mentioning a job id don't hijack its card.
+        match = re.search(r"· `#(\d+)`", text)
+        if not match:
+            return
+        job_id = int(match.group(1))
+        if any(w in text for w in
+               ("Complete", "Failed", "Cancelled", "Skipped")):
+            self._cards.pop(job_id, None)
+        else:
+            self._cards[job_id] = (msg, text)
+
+    async def _refresh_card_buttons(self, job_id: int) -> None:
+        """Flip a card's Pause/Resume button to match current state.
+
+        Markup-only edit, so the card text is untouched. Without
+        this, pausing a Telegram file download left a Pause button
+        that could never resume (no progress edits while paused).
+        """
+        if not self.bot_token:
+            return
+        card = self._cards.get(job_id)
+        if not card:
+            return
+        msg, text = card
+        if not isinstance(msg, _BotApiMessage):
+            return
+        try:
+            await self._bot_api("editMessageReplyMarkup", {
+                "chat_id": msg.chat_id, "message_id": msg.id,
+                "reply_markup": self._buttons_for(text)})
+        except Exception as exc:  # e.g. markup already current
+            log.debug("Card button refresh for job #%s failed: %s",
+                      job_id, exc)
+
     async def reply(self, event: Any, text: str, retries: int = 5) -> Any:
+        msg = await self._reply(event, text, retries=retries)
+        self._remember_card(msg, text)
+        return msg
+
+    async def _reply(self, event: Any, text: str, retries: int = 5) -> Any:
         from telethon.errors import FloodWaitError
 
         for attempt in range(retries):
@@ -261,6 +318,7 @@ class BotService:
 
         if msg is None:
             return
+        self._remember_card(msg, text)
         now = time.time()
         if not force and now - self._last_edit.get(msg.id, 0) < self.settings.ui_secs:
             return
@@ -346,6 +404,7 @@ class BotService:
                     raise
             finally:
                 self.active.pop(job_id, None)
+                self._cards.pop(job_id, None)
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
         downloader = DOWNLOADERS.get(meta.get("type", ""))
@@ -580,6 +639,7 @@ class BotService:
                                     else _signal.SIGCONT)
             except (ProcessLookupError, OSError):
                 pass
+        await self._refresh_card_buttons(job_id)
         if not quiet:
             icon = "⏸" if action == "pause" else "▶️"
             self._delete_later(await self.reply(
