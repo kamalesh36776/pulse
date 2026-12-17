@@ -43,6 +43,11 @@ class JobContext:
     active: dict[int, dict]         # shared active-job registry
     reply: Callable[..., Awaitable[Any]]
     edit: Callable[..., Awaitable[None]]
+    # Schedules auto-deletion of a finished/transient card. BotService
+    # injects its _delete_later; the no-op default keeps direct
+    # construction (tests, scripts) working.
+    delete_later: Callable[[Any, float], None] = field(
+        default=lambda msg, delay=10.0: None)
     env: dict[str, str] = field(default_factory=dict)
 
     def paused(self) -> bool:
@@ -232,6 +237,8 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
             ]),
             force=True,
         )
+        if ctx.user_cancelled():
+            ctx.delete_later(msg, 10)
         raise
 
 
@@ -427,8 +434,9 @@ async def file_dl(ctx: JobContext) -> None:
     event = await _recover_event(ctx)
     if event is None or not getattr(event, "document", None):
         ctx.store.set_state(ctx.job_id, "failed")
-        await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
+        fail_msg = await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
                                    ["Original message no longer accessible after restart."]))
+        ctx.delete_later(fail_msg, 10)
         return
     ctx.event = event
 
