@@ -8,6 +8,7 @@ Each downloader receives a :class:`JobContext` and either returns
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -26,6 +27,30 @@ from .rename import rename_media_files, safe_join, smart_rename
 log = logging.getLogger(__name__)
 
 TG_CHUNK_SIZE = 512 * 1024  # Telegram API per-part limit; resume aligns to it
+
+
+def chunk_count(total: int, chunk: int = TG_CHUNK_SIZE) -> int:
+    return (total + chunk - 1) // chunk if total > 0 else 0
+
+
+def segment_plan(total: int, workers: int,
+                 chunk: int = TG_CHUNK_SIZE) -> list[tuple[int, int]]:
+    """Split file into (start_chunk, end_chunk_exclusive) per worker."""
+    n = chunk_count(total, chunk)
+    if n == 0:
+        return []
+    workers = max(1, min(workers, n))
+    base, extra = divmod(n, workers)
+    plan, start = [], 0
+    for i in range(workers):
+        size = base + (1 if i < extra else 0)
+        plan.append((start, start + size))
+        start += size
+    return plan
+
+
+def chunk_bytes(index: int, total: int, chunk: int = TG_CHUNK_SIZE) -> int:
+    return max(0, min(chunk, total - index * chunk))
 
 
 @dataclass
@@ -425,11 +450,11 @@ async def gdrive_dl(ctx: JobContext) -> None:
 
 
 async def file_dl(ctx: JobContext) -> None:
-    """Telegram document download: sequential stream, resume-safe .part file.
+    """Telegram document download: parallel segmented streams.
 
-    A single ``iter_download`` stream is used deliberately — parallel
-    offset streams corrupt files (chunks don't stop cleanly at boundaries)
-    and invite FloodWaits. Resume offsets align to TG_CHUNK_SIZE.
+    Segments are chunk-aligned with a bitmap sidecar for resume;
+    each stream is bounded by ``limit`` so it cannot overrun its
+    segment. Pause/cancel/progress behave as before.
     """
     event = await _recover_event(ctx)
     if event is None or not getattr(event, "document", None):
@@ -459,63 +484,120 @@ async def file_dl(ctx: JobContext) -> None:
         ctx.refresh_jellyfin()
         return
 
-    already = 0
-    if part.exists():
-        raw_size = part.stat().st_size
-        if raw_size > 0:
-            already = (raw_size // TG_CHUNK_SIZE) * TG_CHUNK_SIZE
-            if already != raw_size:
-                os.truncate(part, already)
-            log.info("Resuming %s from %s / %s",
-                     name, human_size(already), human_size(total))
+    # Parallel segmented download with a chunk bitmap sidecar, so
+    # resume works even though segments finish out of order. Legacy
+    # .part files (contiguous, no sidecar) are honoured.
+    from .config import load_panel_settings
+    workers = load_panel_settings(ctx.settings.data_dir)["tg_parallel"] \
+        if getattr(ctx.settings, "data_dir", None) else \
+        getattr(ctx.settings, "tg_parallel", 4)
+    if total < 8 * 1024**2:
+        workers = 1
+    n_chunks = chunk_count(total) if total else 0
+    sidecar = part.with_name(part.name + ".json")
+    done: list[bool] = [False] * n_chunks
+    if total and sidecar.exists():
+        try:
+            saved = json.loads(sidecar.read_text())
+            if saved.get("total") == total and len(saved.get("done", [])) == n_chunks:
+                done = [bool(x) for x in saved["done"]]
+        except Exception:
+            pass
+    elif total and part.exists() and part.stat().st_size > 0:
+        legacy = min(part.stat().st_size // TG_CHUNK_SIZE, n_chunks)
+        done = [i < legacy for i in range(n_chunks)]
+    already = sum(chunk_bytes(i, total) for i, d in enumerate(done) if d)
+    current = already
 
     msg = await ctx.reply(event, card(
         "▶️" if already else "⬇️", "Downloading", ctx.job_id, [
             f"📄 `{md_escape(name)}`",
             *([f"⏩ Resuming from `{human_size(already)}`"] if already else []),
-            f"📂 `{Path(ctx.dest).name}`", "🚀 Connecting...",
+            f"📂 `{Path(ctx.dest).name}`", f"🚀 Connecting ({workers} streams)...",
         ]))
-
     start = time.time()
     last_ui = 0.0
-    current = already
     fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
-    os.lseek(fd, already, os.SEEK_SET)
-    try:
-        async for chunk in ctx.tg.iter_download(
-            event.document, offset=already, request_size=TG_CHUNK_SIZE
-        ):
-            if ctx.cancelled():
-                raise asyncio.CancelledError()
-            while ctx.paused():
-                await asyncio.sleep(1)
+    if total:
+        os.ftruncate(fd, total)
+
+    def save_sidecar() -> None:
+        try:
+            sidecar.write_text(json.dumps({"total": total, "done": done}))
+        except OSError:
+            pass
+
+    async def progress() -> None:
+        nonlocal last_ui
+        now = time.time()
+        if now - last_ui < ctx.settings.ui_secs:
+            return
+        last_ui = now
+        speed = (current - already) / (now - start + 0.001)
+        pct = (current / total * 100) if total else 100.0
+        await ctx.edit(msg, card("⬇️", "Downloading", ctx.job_id, [
+            f"📄 `{md_escape(name)}`", f"📊 `{bar(pct)}`",
+            f"📈 **{pct:.1f}%** · `{human_size(current)}` / `{human_size(total)}`",
+            f"⚡ `{human_size(speed)}/s`  ⏱ `{eta_str((total-current)/(speed+0.001))}`",
+            f"📂 `{Path(ctx.dest).name}`",
+        ]))
+        ctx.store.patch_meta(ctx.job_id, name=name, progress=round(pct, 1),
+                             done_bytes=current, total_bytes=total, speed=speed)
+
+    async def segment(first: int, last: int) -> None:
+        nonlocal current
+        idx = first
+        while idx < last:
+            if done[idx]:
+                idx += 1
+                continue
+            # contiguous run of missing chunks in this segment
+            run_end = idx
+            while run_end < last and not done[run_end]:
+                run_end += 1
+            offset = idx * TG_CHUNK_SIZE
+            async for chunk in ctx.tg.iter_download(
+                    event.document, offset=offset,
+                    request_size=TG_CHUNK_SIZE, limit=run_end - idx):
                 if ctx.cancelled():
                     raise asyncio.CancelledError()
-            os.write(fd, chunk)
-            current += len(chunk)
-            await asyncio.sleep(0)  # keep Telethon keepalives fed
-            now = time.time()
-            if now - last_ui >= ctx.settings.ui_secs:
-                last_ui = now
-                speed = (current - already) / (now - start + 0.001)
-                pct = (current / total * 100) if total else 100.0
-                await ctx.edit(msg, card("⬇️", "Downloading", ctx.job_id, [
-                    f"📄 `{md_escape(name)}`",
-                    f"📊 `{bar(pct)}`",
-                    f"📈 **{pct:.1f}%** · `{human_size(current)}` / `{human_size(total)}`",
-                    f"⚡ `{human_size(speed)}/s`  "
-                    f"⏱ `{eta_str((total - current) / (speed + 0.001))}`",
-                    f"📂 `{Path(ctx.dest).name}`",
-                ]))
-                ctx.store.patch_meta(
-                    ctx.job_id, name=name, progress=round(pct, 1),
-                    done_bytes=current, total_bytes=total, speed=speed,
-                )
+                while ctx.paused():
+                    await asyncio.sleep(1)
+                    if ctx.cancelled():
+                        raise asyncio.CancelledError()
+                expect = chunk_bytes(idx, total)
+                os.pwrite(fd, chunk[:expect], idx * TG_CHUNK_SIZE)
+                if not done[idx]:
+                    done[idx] = True
+                    current += expect
+                idx += 1
+                save_sidecar()
+                await progress()
+                if idx >= run_end:
+                    break
+            if idx < run_end:  # stream ended early; retry segment tail
+                raise RuntimeError("Telegram stream ended early")
+
+    try:
+        if total:
+            plan = segment_plan(total, workers)
+            await asyncio.gather(*(segment(a, b) for a, b in plan))
+            if not all(done):
+                raise RuntimeError("Download incomplete: missing chunks")
+        else:  # unknown size: sequential fallback
+            async for chunk in ctx.tg.iter_download(
+                    event.document, request_size=TG_CHUNK_SIZE):
+                if ctx.cancelled():
+                    raise asyncio.CancelledError()
+                os.pwrite(fd, chunk, current)
+                current += len(chunk)
+                total = current
     except asyncio.CancelledError:
-        os.close(fd)
-        fd = -1
+        os.close(fd); fd = -1
         if ctx.user_cancelled():
-            _delete_partial_files([part], ctx.dest)
+            _delete_partial_files([part, sidecar], ctx.dest)
+        else:
+            save_sidecar()
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
             f"📄 `{md_escape(name)}`",
             "🧹 Partial file cleared." if ctx.user_cancelled()
@@ -524,12 +606,13 @@ async def file_dl(ctx: JobContext) -> None:
         ctx.delete_later(msg, 10)
         raise
     except Exception as exc:
-        os.close(fd)
-        fd = -1
+        os.close(fd); fd = -1
+        save_sidecar()
         raise RuntimeError(f"Download stream error: {exc}") from exc
     finally:
         if fd != -1:
             os.close(fd)
+    sidecar.unlink(missing_ok=True)
 
     actual = part.stat().st_size
     if total and actual != total:
