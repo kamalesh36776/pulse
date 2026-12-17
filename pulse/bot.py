@@ -228,8 +228,20 @@ class BotService:
         return None
 
     def _delete_later(self, msg: Any, delay: float = 10.0) -> None:
-        """Auto-delete transient error/failed cards; only active stays."""
+        """Auto-delete transient cards; panel cleanup timings override
+        the 30s complete / 10s transient defaults."""
         if msg is None:
+            return
+        try:
+            from .config import load_panel_settings
+            ps = load_panel_settings(self.settings.data_dir)
+            if delay == 30:
+                delay = ps["cleanup_complete_secs"]
+            elif delay == 10:
+                delay = ps["cleanup_transient_secs"]
+        except Exception:
+            pass
+        if delay <= 0:
             return
         async def _delete():
             await asyncio.sleep(delay)
@@ -699,9 +711,12 @@ class BotService:
         self.tg.add_event_handler(
             self.handle, events.NewMessage(chats=self.channel_ids)
         )
+        from .config import load_panel_settings
+        worker_count = load_panel_settings(
+            self.settings.data_dir).get("workers", self.settings.max_workers)
         workers = [
             asyncio.create_task(self._worker(i))
-            for i in range(self.settings.max_workers)
+            for i in range(worker_count)
         ]
         try:
             await self.tg.run_until_disconnected()
