@@ -20,6 +20,7 @@
       <nav>
         <button data-view="overview" class="on">Overview</button>
         <button data-view="downloads">Downloads</button>
+        <button data-view="library">Library</button>
         <button data-view="settings">Setup</button>
         <button data-view="smb">SMB share</button>
       </nav>
@@ -42,6 +43,10 @@
 
       <section id="view-overview" class="view">
         <div class="stats" id="stats"></div>
+        <div class="card">
+          <h2>Live speed</h2>
+          <canvas id="speedChart" width="800" height="160" style="width:100%;height:160px"></canvas>
+        </div>
         <div class="card">
           <h2>Active transfers</h2>
           <div id="liveList" class="list"></div>
@@ -75,7 +80,28 @@
         </div>
       </section>
 
+      <section id="view-library" class="view hidden">
+        <div class="card">
+          <h2>Library browser</h2>
+          <p class="hint" id="libPath">/</p>
+          <div class="actions"><button id="libUp">⬆ Up</button></div>
+          <div id="libList" class="list"></div>
+        </div>
+      </section>
+
       <section id="view-settings" class="view hidden">
+        <div class="card">
+          <h2>Pulse settings</h2>
+          <div class="grid2">
+            <label>Workers (next bot start)<input id="setWorkers" type="number" min="1" max="8"></label>
+            <label>Telegram parallel streams<input id="setParallel" type="number" min="1" max="8"></label>
+            <label>Speed limit KB/s (0 = unlimited)<input id="setSpeed" type="number" min="0"></label>
+            <label>Complete card cleanup (s)<input id="setCleanDone" type="number" min="0"></label>
+            <label>Transient card cleanup (s)<input id="setCleanTmp" type="number" min="0"></label>
+          </div>
+          <div class="actions"><button id="saveSettingsBtn" class="primary">Save settings</button></div>
+          <p class="hint">Speed limit applies immediately; workers/cleanup/parallel apply on next bot start or job. Updates are never executed from the panel — run scripts/update.sh on the server.</p>
+        </div>
         <div class="card">
           <h2>Telegram</h2>
           <div class="grid2">
