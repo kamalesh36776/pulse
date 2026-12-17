@@ -81,9 +81,27 @@ class Aria2:
         return self._retry(lambda: self.api.add_torrent(
             torrent_path, options={"dir": dest, **self.TORRENT_OPTIONS}))
 
+    @staticmethod
+    def http_options_for_size(size_bytes: int | None) -> dict[str, str]:
+        """Scale connections/split to file size (unknown = large)."""
+        opts = dict(Aria2.HTTP_OPTIONS)
+        if size_bytes is not None and size_bytes < 10 * 1024**2:
+            opts.update(split="4", **{"max-connection-per-server": "4",
+                                      "min-split-size": "256K"})
+        elif size_bytes is not None and size_bytes < 200 * 1024**2:
+            opts.update(split="8", **{"max-connection-per-server": "8",
+                                      "min-split-size": "512K"})
+        return opts
+
+    def set_speed_limit_kbps(self, kbps: int) -> None:
+        self.api.client.call("aria2.changeGlobalOption",
+                             {"max-overall-download-limit": f"{max(0, kbps)}K"})
+
     def add_uris(self, urls: list[str], dest: str, out: str | None = None,
-                 extra_options: dict | None = None) -> Any:
-        options: dict[str, str] = {"dir": dest, **self.HTTP_OPTIONS}
+                 extra_options: dict | None = None,
+                 size_bytes: int | None = None) -> Any:
+        options: dict[str, str] = {"dir": dest,
+                                   **self.http_options_for_size(size_bytes)}
         if out:
             options["out"] = out
         if extra_options:
