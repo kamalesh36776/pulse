@@ -6,6 +6,12 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.3.3] - 2026-12-17
+
+### Fixed
+- Copilot PR #2: queue cancellation and deduplication races —
+  atomic job claim/dedupe, cancel requests finalised reliably.
+
 ## [2.3.2] - 2026-12-17
 
 ### Fixed
