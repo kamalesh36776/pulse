@@ -29,6 +29,19 @@ done
 if [[ -z "$REPO" && -f .env ]]; then
   REPO="$(grep -E '^PULSE_GITHUB_REPO=' .env | tail -1 | cut -d= -f2- || true)"
 fi
+# A private repo also needs a read-only token, or GitHub answers 404.
+TOKEN="${PULSE_GITHUB_TOKEN:-}"
+if [[ -z "$TOKEN" && -f .env ]]; then
+  TOKEN="$(grep -E '^PULSE_GITHUB_TOKEN=' .env | tail -1 | cut -d= -f2- || true)"
+fi
+
+gh_curl() { # curl to GitHub, token via config on stdin (not in argv)
+  if [[ -n "$TOKEN" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -K - "$@"
+  else
+    curl "$@"
+  fi
+}
 
 current_version() {
   if [[ -f VERSION ]]; then tr -d '[:space:]' < VERSION;
@@ -37,7 +50,7 @@ current_version() {
 
 latest_release() { # prints "tag<TAB>tarball_url" or fails
   [[ -n "$REPO" ]] || return 1
-  curl -fsSL --max-time 15 \
+  gh_curl -fsSL --max-time 15 \
     -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
     | python3 -c '
@@ -65,7 +78,7 @@ if [[ -z "$REPO" ]]; then
 fi
 
 if ! RELEASE="$(latest_release)"; then
-  echo "Could not reach GitHub releases for $REPO (offline?). Nothing changed."
+  echo "No GitHub release found for $REPO — private repo without PULSE_GITHUB_TOKEN, no Release published yet, or offline. Nothing changed."
   [[ "$CHECK_ONLY" == "1" ]] && exit 0 || exit 1
 fi
 TAG="${RELEASE%%$'\t'*}"
@@ -117,7 +130,8 @@ if [[ -d .git ]]; then
 else
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL --max-time 120 "$TARBALL" -o "$TMP/release.tar.gz"
+  gh_curl -fsSL --max-time 120 -H "Accept: application/vnd.github+json" \
+    "$TARBALL" -o "$TMP/release.tar.gz"
   tar -xzf "$TMP/release.tar.gz" -C "$TMP"
   SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -1)"
   # Sync code over the stack, preserving data/, library/, .env, backups/.
