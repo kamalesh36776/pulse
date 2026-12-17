@@ -321,7 +321,7 @@ class BotService:
         ctx = JobContext(
             job_id=job_id, event=event, dest=dest, meta=meta,
             settings=self.settings, store=self.store, aria=self.aria,
-            tg=self.tg, active=self.active, reply=self.reply, edit=self.edit,
+            tg=self.tg, active=self.active, reply=self.reply, edit=self.edit, delete_later=self._delete_later,
             env=self.env,
         )
         for attempt in range(1, self.settings.max_retries + 1):
@@ -364,13 +364,13 @@ class BotService:
         parsed = parse_message(event.text or "", has_document=bool(event.document))
 
         if parsed.kind == "help":
-            await self.reply(event, HELP_TEXT)
+            self._delete_later(await self.reply(event, HELP_TEXT), 60)
             return
         if parsed.kind == "menu":
-            await self.reply(event, self._menu_text())
+            self._delete_later(await self.reply(event, self._menu_text()), 60)
             return
         if parsed.kind == "status":
-            await self.reply(event, self._status_text())
+            self._delete_later(await self.reply(event, self._status_text()), 30)
             return
         if parsed.kind == "control":
             await self._control(event, parsed.action or "cancel",
@@ -402,8 +402,7 @@ class BotService:
             queued = self.enqueue(event, dest, meta, parsed.priority)
             dup = await self.reply(event, f"{prefix} → `{dest.name}`" if queued
                                    else "⚠️ Already in queue.")
-            if not queued:
-                self._delete_later(dup, 10)
+            self._delete_later(dup, 10 if not queued else 15)
             return
 
         kind = classify_url(parsed.url or "")
@@ -415,8 +414,7 @@ class BotService:
         queued = self.enqueue(event, dest, meta, parsed.priority)
         dup = await self.reply(event, f"{icon} {prefix} → `{dest.name}`" if queued
                                else "⚠️ Already in queue.")
-        if not queued:
-            self._delete_later(dup, 10)
+        self._delete_later(dup, 10 if not queued else 15)
 
     async def _on_callback(self, event: Any) -> None:
         """Inline-button taps from the BotFather companion (owner only)."""
