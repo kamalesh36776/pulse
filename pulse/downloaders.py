@@ -125,6 +125,22 @@ async def _run_segments(segment: Callable[[int, int], Awaitable[None]],
         raise
 
 
+def flood_wait_seconds(exc: BaseException) -> float | None:
+    """Seconds to wait if ``exc`` is a Telethon FloodWaitError.
+
+    Telethon auto-sleeps flood waits up to the client's
+    ``flood_sleep_threshold`` (120s in Pulse); longer waits raise.
+    Detected by class name + ``seconds`` attribute so this module
+    does not need Telethon importable to classify the error.
+    """
+    if type(exc).__name__ != "FloodWaitError":
+        return None
+    seconds = getattr(exc, "seconds", None)
+    if isinstance(seconds, (int, float)) and seconds >= 0:
+        return float(seconds)
+    return None
+
+
 @dataclass
 class JobContext:
     """Everything a downloader needs, injected by the bot service."""
@@ -773,6 +789,7 @@ async def file_dl(ctx: JobContext) -> None:
     async def segment(first: int, last: int) -> None:
         nonlocal current
         idx = first
+        flood_waits = 0
         while idx < last:
             if done[idx]:
                 idx += 1
@@ -782,35 +799,56 @@ async def file_dl(ctx: JobContext) -> None:
             while run_end < last and not done[run_end]:
                 run_end += 1
             offset = idx * TG_CHUNK_SIZE
-            async for chunk in ctx.tg.iter_download(
-                    event.document, offset=offset,
-                    request_size=TG_CHUNK_SIZE, limit=run_end - idx):
-                if ctx.cancelled():
-                    raise asyncio.CancelledError()
-                if ctx.paused():
-                    save_sidecar(force=True)
-                while ctx.paused():
-                    await asyncio.sleep(1)
+            try:
+                async for chunk in ctx.tg.iter_download(
+                        event.document, offset=offset,
+                        request_size=TG_CHUNK_SIZE, limit=run_end - idx):
                     if ctx.cancelled():
                         raise asyncio.CancelledError()
-                expect = chunk_bytes(idx, total)
-                if len(chunk) != expect:
-                    raise RuntimeError(
-                        f"Telegram chunk {idx}: got {len(chunk)} of "
-                        f"{expect} bytes")
-                written = os.pwrite(fd, chunk, idx * TG_CHUNK_SIZE)
-                if written != expect:
-                    raise RuntimeError(
-                        f"Short write on chunk {idx}: {written} of "
-                        f"{expect} bytes")
-                if not done[idx]:
-                    done[idx] = True
-                    current += expect
-                idx += 1
-                save_sidecar()
-                await progress()
-                if idx >= run_end:
-                    break
+                    if ctx.paused():
+                        save_sidecar(force=True)
+                    while ctx.paused():
+                        await asyncio.sleep(1)
+                        if ctx.cancelled():
+                            raise asyncio.CancelledError()
+                    expect = chunk_bytes(idx, total)
+                    if len(chunk) != expect:
+                        raise RuntimeError(
+                            f"Telegram chunk {idx}: got {len(chunk)} of "
+                            f"{expect} bytes")
+                    written = os.pwrite(fd, chunk, idx * TG_CHUNK_SIZE)
+                    if written != expect:
+                        raise RuntimeError(
+                            f"Short write on chunk {idx}: {written} of "
+                            f"{expect} bytes")
+                    if not done[idx]:
+                        done[idx] = True
+                        current += expect
+                    idx += 1
+                    save_sidecar()
+                    await progress()
+                    if idx >= run_end:
+                        break
+            except Exception as exc:
+                wait = flood_wait_seconds(exc)
+                if wait is None or flood_waits >= 10:
+                    raise
+                # Long flood wait (> Telethon's auto-sleep threshold):
+                # back off and resume this segment from the bitmap
+                # instead of failing the whole job.
+                flood_waits += 1
+                save_sidecar(force=True)
+                log.warning("Telegram flood wait %.0fs on job %s "
+                            "(segment %s, wait %s/10)",
+                            wait, ctx.job_id, first, flood_waits)
+                deadline = wait + 1
+                while deadline > 0:
+                    if ctx.cancelled():
+                        raise asyncio.CancelledError()
+                    step = min(1.0, deadline)
+                    await asyncio.sleep(step)
+                    deadline -= step
+                continue
             if idx < run_end:  # stream ended early; retry segment tail
                 raise RuntimeError("Telegram stream ended early")
 
