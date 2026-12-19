@@ -31,6 +31,7 @@ from .aria2_client import Aria2
 from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
 from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
                      load_panel_settings, secure_permissions)
+from .downloaders import cleanup_cancelled_job
 from .jobs import JobStore
 from .netguard import ip_allowed
 from .smb import SmbManager, sanitise_name
@@ -597,6 +598,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if store is None:
             return JSONResponse({"ok": False, "error": "No jobs"}, status_code=404)
         try:
+            job = store.get(job_id)
             meta = store.request_cancel(job_id)
         finally:
             store.close()
@@ -605,9 +607,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"ok": False, "error": "Job not found or already finished"},
                 status_code=404,
             )
-        gid = meta.get("gid")
-        if gid:
-            aria().remove(gid)
+        # Capture paths and delete partials here, not just remove()
+        # the GID: removal first left the bot's watcher unable to
+        # learn the file paths, so partials survived panel cancels.
+        # Doing it in the panel also stops aria2 when the bot is down;
+        # the watcher cleanup afterwards is idempotent.
+        if job:
+            cleanup_cancelled_job(aria(), job["dest"], meta)
         return {"ok": True}
 
     @app.post("/api/aria/{gid}/{action}")
@@ -623,7 +629,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif action == "resume":
                 client.resume(gid)
             elif action == "cancel":
-                client.remove(gid)
+                # Paths before removal, partials deleted (see above).
+                cleanup_cancelled_job(
+                    client, str(settings.library_root), {"gid": gid})
             else:
                 return JSONResponse({"ok": False, "error": "unknown action"},
                                     status_code=400)
