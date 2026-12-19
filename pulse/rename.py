@@ -1,4 +1,4 @@
-"""Smart media renaming and torrent-leftover cleanup (stdlib only)."""
+"""Smart media renaming and torrent-leftover cleanup."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
+from .mkvmeta import clean_mkv_titles
+
 log = logging.getLogger(__name__)
 
 _RE_NOISE = re.compile(
     r"\b(bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|hdtv|dvdrip"
     r"|hdrip|1080p|720p|480p|2160p|4k|uhd|hevc|x264|x265|h264|h265"
-    r"|avc|aac|ac3|dts|dd5?\.?1|atmos|truehd|10bit|hdr|sdr|remux"
+    r"|avc|aac(?:\s?5\s1)?|ac3|dts|dd[p+]?\s?5\s1|dd5?\.?1"
+    r"|atmos|truehd|10bit|hdr|sdr|remux"
     r"|proper|repack|yts|yify|rarbg|ettv|psa|ntb|evo|sparks"
     r"|hq|hd|fullhd|web|amzn|nf|dsnp|hmax|atvp"
     r"|predvd|dvdscr|cam|ts|tc|sample|uncut|extended|directors|cut)\b",
@@ -40,6 +43,17 @@ _RE_MULTI_EP = re.compile(
     r"\bS(?P<season>\d{1,2})[\s._-]*E(?P<first>\d{1,3})"
     r"(?:[\s._-]*E|-|~)(?P<last>\d{1,3})\b", re.IGNORECASE)
 _RE_ANIME_NUM = re.compile(r"\s-\s(\d{1,4})(?:\s|$)")
+# Movie-release tags. With a release year also present, a trailing
+# " - 192" is release junk (e.g. an audio bitrate), not an anime
+# episode: "Ramayana 2026 Tamil DD+5.1 - 192" is a movie, while a
+# fansub name like "Frieren - 07" or "Naruto 2002 - 192" (year but
+# no release tags) still reads as an episode.
+_RE_RELEASE_TAGS = re.compile(
+    r"\b(tamil|telugu|hindi|malayalam|kannada|dual\s+audio|multi\s+audio"
+    r"|dd[p+]?|aac|ac3|dts|atmos|truehd|web-?dl|webrip|bluray|blu-ray"
+    r"|hdrip|bdrip|dvdrip|hdtv)\b",
+    re.IGNORECASE,
+)
 _RE_SITE_PREFIX = re.compile(
     r"^(?:www\.)?(?:[\w-]+\.)+(?:com|net|org|io|in|me|cc|xyz|de|gg|bz|to|vip|site|online)\s*[-–—]\s*",
     re.IGNORECASE)
@@ -52,7 +66,7 @@ _UNSAFE_CHARS = re.compile(r'[\[\]{}<>:"/\\|?*\x00-\x1f]')
 # can always create its .part and sidecar next to the final name.
 MAX_FILENAME_BYTES = 245
 _RE_KEEP_SUFFIX = re.compile(
-    r"^(?P<title>.*?)(?P<suffix> - S\d{2}E\d{2}(?:-E\d{2})?"
+    r"^(?P<title>.*?)(?P<suffix> - S\d{2}E\d{2,3}(?:-E\d{2,3})?"
     r"| \(\d{4}\)| \(\d+\))?(?P<ext>\.[A-Za-z0-9]{1,10})?$"
 )
 
@@ -106,7 +120,11 @@ def smart_rename(raw: str | None) -> str:
     if not (ep_match or ep_only or multi_match):
         cand = _RE_ANIME_NUM.search(stem)
         # "Title - 07" is an episode; "Title - 2024" is a year, not ep 2024.
-        if cand and int(cand.group(1)) < 1000:
+        # A year plus movie-release tags makes it a movie release, so
+        # the trailing number is junk, not an episode (see above).
+        if cand and int(cand.group(1)) < 1000 and not (
+                _RE_YEAR.search(stem[: cand.start()])
+                and _RE_RELEASE_TAGS.search(stem)):
             anime_match = cand
     year_match = None
     if not (ep_match or ep_only or multi_match or anime_match):
@@ -194,7 +212,8 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
 
     Files outside ``dest`` (path-traversal guard) and non-media files are
     skipped. Name collisions get a ``(2)``, ``(3)``… suffix. Returns the
-    new filenames.
+    new filenames. MKVs also get their container/track titles cleaned
+    to match (see :mod:`pulse.mkvmeta`); that never fails the rename.
     """
     root = Path(dest).resolve()
     renamed: list[str] = []
@@ -206,7 +225,8 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
             if not MEDIA_EXT_RE.search(path.name):
                 continue
             clean = smart_rename(path.name)
-            ep = re.search(r"^(.*) - S(\d{2})E\d{2}(?:-E\d{2})?(\.[^.]+)$", clean)
+            ep = re.search(
+                r"^(.*) - S(\d{2})E\d{2,3}(?:-E\d{2,3})?(\.[^.]+)$", clean)
             movie = re.search(r"^(.* \(\d{4}\))(\.[^.]+)$", clean)
             if ep:  # Show/Season 01/Show - S01E03.mkv (Jellyfin layout)
                 folder = root / ep.group(1) / f"Season {int(ep.group(2)):02d}"
@@ -217,6 +237,7 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
             folder.mkdir(parents=True, exist_ok=True)
             target = folder / clean
             if target.resolve() == path:
+                clean_mkv_titles(target)
                 continue
             if target.exists():
                 base, ext = target.stem, target.suffix
@@ -238,6 +259,7 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
                     if not sub_target.exists():
                         sub.rename(sub_target)
             renamed.append(target.name)
+            clean_mkv_titles(target)
             # Prune release junk (YTSProxies.txt, cover jpg, nfo) and the
             # now-empty release folder the torrent downloaded into.
             if path.parent != root:
