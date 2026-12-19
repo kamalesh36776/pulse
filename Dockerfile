@@ -8,11 +8,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # No samba package: Pulse uses the host's existing Samba server and
 # never creates a second one. procps provides pgrep for entrypoint.
+# mkvtoolnix provides mkvmerge/mkvpropedit for cleaning MKV
+# container/track titles on completion (pulse/mkvmeta.py).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-venv \
         python3-pip \
         aria2 \
+        mkvtoolnix \
         ca-certificates \
         tini \
         cifs-utils \
