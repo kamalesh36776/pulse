@@ -6,6 +6,33 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.4.3] - 2026-12-19
+
+### Added
+- MKV container/track title cleanup on completion
+  (`pulse/mkvmeta.py`, mkvtoolnix in the image): segment title
+  and video track name become the clean library name, audio and
+  subtitle track names become the clean language name (channel
+  layout added only to tell same-language audio tracks apart),
+  and all tags are deleted. No more encoder/site names in
+  Jellyfin's audio picker. Metadata only, no re-encode; a
+  failure here never fails the download.
+
+### Fixed
+- Renaming: a movie release name ending in a bare number
+  ("Ramayana.2026.Tamil.HQ.WEB-DL.DD+5.1.-.192") was read as an
+  anime episode and landed as "... - S01E192.mkv". A release year
+  plus movie-release tags (language/audio/source) now makes it a
+  movie again ("Ramayana (2026).mkv"); fansub names and explicit
+  SxxExxx markers still read as episodes. DD+/DDP/AAC 5.1 audio
+  tags are stripped as noise, and three-digit episodes
+  (S01E192) now get the Show/Season folder layout too.
+- Telegram downloads: a flood wait longer than Telethon's
+  auto-sleep threshold (120s) no longer fails the job — the
+  segment backs off for the wait and resumes from the bitmap
+  (up to 10 waits per segment), so trying more parallel
+  streams is safe.
+
 ## [2.4.2] - 2026-12-19
 
 ### Fixed
