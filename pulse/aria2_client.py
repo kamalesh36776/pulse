@@ -60,7 +60,10 @@ class Aria2:
     # HTTP wants many parallel connections to the one server.
     TORRENT_OPTIONS = {
         "bt-max-peers": "200",
-        "bt-request-peer-speed-limit": "0",
+        # 0 disables aria2's slow-torrent peer expansion; 100K makes it
+        # hunt for more peers whenever a torrent crawls below 100 KB/s.
+        "bt-request-peer-speed-limit": "100K",
+        "stream-piece-selector": "geom",
         "enable-dht": "true", "enable-dht6": "true",
         "enable-peer-exchange": "true", "bt-enable-lpd": "true",
         "seed-time": "0", "seed-ratio": "0.0",
@@ -163,7 +166,7 @@ def ensure_aria2_daemon(settings, secret: str) -> bool:
         "--max-tries=0", "--retry-wait=10",
         "--max-concurrent-downloads=3",
         "--max-connection-per-server=16", "--split=16",
-        "--min-split-size=1M", "--file-allocation=none",
+        "--min-split-size=1M", "--file-allocation=falloc",
         # seed-time=0: magnets become "complete" instead of seeding forever,
         # so the watcher can finish the job.
         "--seed-time=0", "--seed-ratio=0.0",
@@ -175,12 +178,14 @@ def ensure_aria2_daemon(settings, secret: str) -> bool:
         "--enable-dht=true", "--enable-dht6=true",
         "--dht-listen-port=51413", "--listen-port=51413",
         "--enable-peer-exchange=true", "--bt-enable-lpd=true",
-        "--bt-max-peers=200", "--bt-request-peer-speed-limit=0",
+        "--bt-max-peers=200", "--bt-request-peer-speed-limit=100K",
+        "--stream-piece-selector=geom", "--enable-mmap=true",
         "--bt-tracker-connect-timeout=10", "--bt-tracker-timeout=10",
         "--bt-detach-seed-only=true", "--bt-hash-check-seed=false",
-        "--disk-cache=64M", "--async-dns=true",
+        "--disk-cache=256M", "--async-dns=true",
         "--max-overall-download-limit=0",
-        "--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.moeking.me:6969/announce",
+        "--max-overall-upload-limit=1M",
+        "--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.moeking.me:6969/announce,udp://tracker.tiny-vps.com:6969/announce,udp://open.demonii.com:1337/announce,udp://tracker.coppersurfer.tk:6969/announce,https://tracker.tamersunion.org:443/announce,udp://tracker.bittor.pw:1337/announce",
         f"--save-session={session}", "--save-session-interval=30",
     ]
     if secret:
