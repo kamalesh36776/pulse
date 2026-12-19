@@ -718,3 +718,576 @@ class Test241ButtonsSpeedLimitChart(unittest.IsolatedAsyncioTestCase):
         draw = js[js.index("async function drawChart"):]
         self.assertLess(draw.index('$("#app").classList.contains("hidden")'),
                         draw.index('api("/api/history")'))
+
+
+class Test242RenameFixes(unittest.TestCase):
+    def test_year_in_title_uses_release_year(self):
+        self.assertEqual(smart_rename("1917.2019.1080p.WEB-DL.mkv"),
+                         "1917 (2019).mkv")
+        self.assertEqual(
+            smart_rename("2001.A.Space.Odyssey.1968.1080p.mkv"),
+            "2001 A Space Odyssey (1968).mkv")
+        self.assertEqual(smart_rename("2012.2009.1080p.mkv"),
+                         "2012 (2009).mkv")
+        self.assertEqual(smart_rename("Movie.2024.1080p.mkv"),
+                         "Movie (2024).mkv")
+        # A lone year is the title, not a suffix on download_<ts>.
+        self.assertEqual(smart_rename("1917.mkv"), "1917.mkv")
+
+    def test_language_word_mid_title_kept_trailing_stripped(self):
+        self.assertEqual(
+            smart_rename("The.English.Patient.1996.1080p.mkv"),
+            "The English Patient (1996).mkv")
+        self.assertEqual(smart_rename("Movie.Tamil.2024.1080p.mkv"),
+                         "Movie (2024).mkv")
+        self.assertEqual(smart_rename("Movie English 1080p.mkv"),
+                         "Movie.mkv")
+        self.assertEqual(smart_rename("Dual.2022.1080p.mkv"),
+                         "Dual (2022).mkv")
+
+    def test_subtitle_glob_metachars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Show [1080p].S01E01.mkv").write_bytes(b"x")
+            (root / "Show [1080p].S01E01.en.srt").write_text("subs")
+            renamed = rename_media_files(
+                [root / "Show [1080p].S01E01.mkv"], root)
+            self.assertEqual(renamed, ["Show - S01E01.mkv"])
+            self.assertTrue(
+                (root / "Show" / "Season 01" / "Show - S01E01.en.srt").exists())
+
+    def test_filename_byte_cap(self):
+        out = smart_rename("VeryLongAnimeTitle " + "x" * 300 + " - 07 [1080p].mkv")
+        self.assertLessEqual(len(out.encode()), 245)
+        self.assertTrue(out.endswith(" - S01E07.mkv"))
+        with tempfile.TemporaryDirectory() as tmp:
+            # .part and .part.json must both fit in 255 bytes.
+            (Path(tmp) / (out + ".part.json")).write_bytes(b"x")
+        uni = smart_rename("é" * 200 + ".2024.mkv")
+        self.assertLessEqual(len(uni.encode()), 245)
+        self.assertTrue(uni.endswith(" (2024).mkv"))
+
+
+class Test242DownloadFixes(unittest.IsolatedAsyncioTestCase):
+    def _ctx(self, tmp, dest, tg=None, store=None, aria=None, total=None,
+             active=None, meta=None, job_id=1):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import JobContext
+
+        document = SimpleNamespace(
+            size=total, id=111, access_hash=222,
+            attributes=[SimpleNamespace(file_name="Movie.2024.mkv")])
+        event = SimpleNamespace(id=5, document=document)
+        if store is None:
+            store = SimpleNamespace(
+                get_state=lambda j: "running",
+                patch_meta=lambda *a, **k: None,
+                set_state=lambda *a, **k: None)
+
+        async def reply(ev, text):
+            return SimpleNamespace(id=99)
+
+        async def edit(msg, text, force=False):
+            return None
+
+        return JobContext(
+            job_id=job_id, event=event, dest=str(dest), meta=meta or {},
+            settings=SimpleNamespace(data_dir=Path(tmp), ui_secs=10**12),
+            store=store, aria=aria, tg=tg,
+            active=active if active is not None else {job_id: {"paused": False}},
+            reply=reply, edit=edit)
+
+    @staticmethod
+    def _data(n_chunks):
+        from pulse.downloaders import TG_CHUNK_SIZE
+
+        return b"".join(bytes([i % 251]) * TG_CHUNK_SIZE
+                        for i in range(n_chunks))
+
+    def _full_tg(self, data, calls=None):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import TG_CHUNK_SIZE
+
+        async def iter_download(document, offset=0, request_size=None,
+                                limit=None):
+            if calls is not None:
+                calls.append(offset)
+            sent = 0
+            while limit is None or sent < limit:
+                chunk = data[offset + sent * TG_CHUNK_SIZE:
+                             offset + (sent + 1) * TG_CHUNK_SIZE]
+                if not chunk:
+                    return
+                yield chunk
+                sent += 1
+
+        return SimpleNamespace(iter_download=iter_download)
+
+    async def test_full_size_zero_part_without_sidecar_not_trusted(self):
+        # Kill between ftruncate(total) and first sidecar write left
+        # exactly this state; it used to rename zeros to Complete.
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(16)
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            part = dest / "Movie (2024).mkv.part"
+            with open(part, "wb") as f:
+                f.truncate(total)
+            ctx = self._ctx(tmp, dest, tg=self._full_tg(data, calls),
+                            total=total)
+            await file_dl(ctx)
+            self.assertTrue(calls)
+            final = dest / "Movie (2024)" / "Movie (2024).mkv"
+            self.assertEqual(final.read_bytes(), data)
+
+    async def test_legacy_shorter_part_prefix_still_honoured(self):
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(16)
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            (dest / "Movie (2024).mkv.part").write_bytes(data[:TG_CHUNK_SIZE * 4])
+            ctx = self._ctx(tmp, dest, tg=self._full_tg(data, calls),
+                            total=total)
+            await file_dl(ctx)
+            self.assertNotIn(0, calls)  # first segment already done
+            final = dest / "Movie (2024)" / "Movie (2024).mkv"
+            self.assertEqual(final.read_bytes(), data)
+
+    async def test_sidecar_written_before_ftruncate_and_throttled(self):
+        from unittest import mock
+
+        import pulse.downloaders as dl
+        from pulse.downloaders import TG_CHUNK_SIZE, file_dl
+
+        total = TG_CHUNK_SIZE * 16
+        data = self._data(16)
+        writes = []
+        real_write = dl.write_sidecar_atomic
+        sidecar_at_truncate = []
+        real_truncate = dl.os.ftruncate
+
+        def counting_write(*a, **k):
+            writes.append(1)
+            return real_write(*a, **k)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            sidecar = dest / "Movie (2024).mkv.part.json"
+
+            def checking_truncate(fd, length):
+                sidecar_at_truncate.append(sidecar.exists())
+                return real_truncate(fd, length)
+
+            ctx = self._ctx(tmp, dest, tg=self._full_tg(data), total=total)
+            with mock.patch.object(dl, "write_sidecar_atomic", counting_write), \
+                    mock.patch.object(dl.os, "ftruncate", checking_truncate):
+                await file_dl(ctx)
+            self.assertEqual(sidecar_at_truncate, [True])
+            # 16 chunks, throttled: not one full rewrite per chunk.
+            self.assertLessEqual(len(writes), 2)
+
+    async def test_aria_cancel_deletes_partials(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        from pulse.downloaders import magnet_dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            partial = dest / "Movie.2024.mkv"
+            partial.write_bytes(b"x" * 1000)
+            Path(str(partial) + ".aria2").write_bytes(b"ctrl")
+            removed = set()
+            dl_obj = SimpleNamespace(
+                gid="abc", has_failed=False, is_removed=False,
+                is_complete=False, is_metadata=False, followed_by_ids=[],
+                total_length=10000, completed_length=1000, download_speed=0,
+                name="Movie.2024.mkv",
+                files=[SimpleNamespace(path=str(partial))], error_message="")
+
+            class FakeAria:
+                def get(self, gid):
+                    if gid in removed:
+                        raise RuntimeError("GID not found")
+                    return dl_obj
+
+                def remove(self, gid, files=False):
+                    removed.add(gid)
+
+                def add_magnet(self, url, d):
+                    return dl_obj
+
+                def pause(self, gid):
+                    pass
+
+                def resume(self, gid):
+                    pass
+
+            store = SimpleNamespace(
+                get_state=lambda j: "running",
+                patch_meta=lambda *a, **k: None,
+                set_state=lambda *a, **k: None)
+            active = {1: {"paused": False, "cancelled": False, "gid": "abc"}}
+            ctx = self._ctx(tmp, dest, store=store, aria=FakeAria(),
+                            active=active,
+                            meta={"type": "magnet", "url": "magnet:?x",
+                                  "gid": "abc"})
+            task = asyncio.create_task(magnet_dl(ctx))
+            await asyncio.sleep(0.3)
+            # Bot cancel path: flag + task cancel, NO aria.remove first.
+            active[1]["cancelled"] = True
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(partial.exists())
+            self.assertFalse(Path(str(partial) + ".aria2").exists())
+
+    async def test_pause_before_gid_and_metadata_follow(self):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import magnet_dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            real_file = dest / "Movie.2024.mkv"
+            real_file.write_bytes(b"x" * 100)
+            meta_dl = SimpleNamespace(
+                gid="meta", has_failed=False, is_removed=False,
+                is_complete=True, is_metadata=True, followed_by_ids=["real"],
+                total_length=100, completed_length=100, download_speed=0,
+                name="[METADATA]", files=[], error_message="")
+            real_dl = SimpleNamespace(
+                gid="real", has_failed=False, is_removed=False,
+                is_complete=True, is_metadata=False, followed_by_ids=[],
+                total_length=100, completed_length=100, download_speed=0,
+                name="Movie.2024.mkv",
+                files=[SimpleNamespace(path=str(real_file))],
+                error_message="")
+            calls = []
+
+            class FakeAria:
+                def add_magnet(self, url, d):
+                    calls.append("add")
+                    return meta_dl
+
+                def get(self, gid):
+                    return meta_dl if gid == "meta" else real_dl
+
+                def remove(self, gid, files=False):
+                    calls.append(f"remove:{gid}")
+
+                def pause(self, gid):
+                    calls.append(f"pause:{gid}")
+
+                def resume(self, gid):
+                    calls.append(f"resume:{gid}")
+
+            store = JobStore(Path(tmp) / "jobs.db")
+            jid = store.enqueue({"type": "magnet", "url": "magnet:?x"}, str(dest))
+            store.start_pending(jid, {"type": "magnet", "url": "magnet:?x"})
+            store.patch_meta(jid, paused=True)  # paused before GID existed
+            ctx = self._ctx(
+                tmp, dest, store=store, aria=FakeAria(),
+                active={jid: {"paused": True}},
+                meta={"type": "magnet", "url": "magnet:?x"}, job_id=jid)
+            await magnet_dl(ctx)
+            self.assertIn("pause:meta", calls)
+            self.assertIn("pause:real", calls)
+            # patch_meta(gid=...) must not clobber the paused flag.
+            self.assertTrue(store.get(jid)["meta"].get("paused"))
+            store.close()
+
+    async def _fake_gdown(self, tmp, body):
+        import os
+
+        bindir = Path(tmp) / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / "gdown"
+        fake.write_text("#!/usr/bin/env python3\n" + body)
+        fake.chmod(0o755)
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(bindir) + ":" + old
+        return old
+
+    async def test_gdown_cancel_spares_concurrent_job_file(self):
+        import asyncio
+        import os
+        from types import SimpleNamespace
+
+        from pulse.downloaders import gdrive_dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            old = await self._fake_gdown(
+                tmp,
+                "import pathlib, sys, time\n"
+                "out = sys.argv[sys.argv.index('-O') + 1]\n"
+                "pathlib.Path(out, 'gdrive.partial.mkv').write_bytes(b'g' * 10)\n"
+                "time.sleep(30)\n")
+            try:
+                store = SimpleNamespace(
+                    get_state=lambda j: "running",
+                    patch_meta=lambda *a, **k: None,
+                    set_state=lambda *a, **k: None)
+                active = {1: {"cancelled": False, "paused": False}}
+                ctx = self._ctx(
+                    tmp, dest, store=store, active=active,
+                    meta={"type": "gdrive",
+                          "url": "https://drive.google.com/file/d/x"})
+                task = asyncio.create_task(gdrive_dl(ctx))
+                await asyncio.sleep(1.0)
+                other = dest / "OtherJob.Movie.2024.mkv"
+                other.write_bytes(b"o" * 10)
+                active[1]["cancelled"] = True
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=10)
+                self.assertTrue(other.exists())
+                self.assertFalse((dest / "gdrive.partial.mkv").exists())
+                self.assertEqual(
+                    [p for p in dest.iterdir()
+                     if p.name.startswith(".pulse-gdown")], [])
+            finally:
+                os.environ["PATH"] = old
+
+    async def test_gdown_success_spares_concurrent_job_file(self):
+        import asyncio
+        import os
+        from types import SimpleNamespace
+
+        from pulse.downloaders import gdrive_dl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            old = await self._fake_gdown(
+                tmp,
+                "import pathlib, sys, time\n"
+                "time.sleep(0.5)\n"
+                "out = sys.argv[sys.argv.index('-O') + 1]\n"
+                "pathlib.Path(out, 'Drive.Movie.2023.1080p.mkv')"
+                ".write_bytes(b'd' * 10)\n")
+            try:
+                store = SimpleNamespace(
+                    get_state=lambda j: "running",
+                    patch_meta=lambda *a, **k: None,
+                    set_state=lambda *a, **k: None)
+                ctx = self._ctx(
+                    tmp, dest, store=store,
+                    meta={"type": "gdrive",
+                          "url": "https://drive.google.com/file/d/x"})
+                task = asyncio.create_task(gdrive_dl(ctx))
+                await asyncio.sleep(0.2)
+                other = dest / "OtherJob.Movie.2024.mkv"
+                other.write_bytes(b"o" * 10)
+                await asyncio.wait_for(task, timeout=10)
+                self.assertTrue(other.exists())  # not renamed away
+                self.assertTrue(
+                    (dest / "Drive Movie (2023)" / "Drive Movie (2023).mkv")
+                    .exists())
+                self.assertEqual(
+                    [p for p in dest.iterdir()
+                     if p.name.startswith(".pulse-gdown")], [])
+            finally:
+                os.environ["PATH"] = old
+
+
+class Test242BotFixes(unittest.IsolatedAsyncioTestCase):
+    def _service(self, tmp):
+        from types import SimpleNamespace
+
+        import pulse.bot as botmod
+
+        svc = botmod.BotService.__new__(botmod.BotService)
+        svc.settings = SimpleNamespace(max_retries=3, min_free_gb=0,
+                                       ui_secs=4, data_dir=Path(tmp))
+        svc.store = JobStore(Path(tmp) / "jobs.db")
+        svc.aria = None
+        svc.tg = None
+        svc.active = {}
+        svc.env = {}
+        svc._stopping = False
+        svc._cards = {}
+        svc.bot_token = ""
+        svc.channel_ids = [-100]
+        replies = []
+
+        async def fake_reply(ev, text):
+            replies.append(text)
+            return SimpleNamespace(id=1)
+
+        async def fake_edit(*a, **k):
+            return None
+
+        svc.reply = fake_reply
+        svc.edit = fake_edit
+        svc._delete_later = lambda msg, delay=10: None
+        return svc, replies
+
+    async def test_cancel_during_retry_sleep_cleans_partials(self):
+        import asyncio
+
+        import pulse.bot as botmod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            part = dest / "Movie (2024).mkv.part"
+            side = Path(str(part) + ".json")
+
+            async def failing(ctx):
+                part.write_bytes(b"x" * 100)
+                side.write_text("{}")
+                ctx.store.patch_meta(ctx.job_id, name="Movie (2024).mkv")
+                raise RuntimeError("stream boom")
+
+            orig = botmod.DOWNLOADERS["file"]
+            botmod.DOWNLOADERS["file"] = failing
+            try:
+                svc, _ = self._service(tmp)
+                jid = svc.store.enqueue(
+                    {"type": "file", "chat_id": 1, "msg_id": 2}, str(dest))
+                svc.active[jid] = {"cancelled": False, "paused": False}
+                task = asyncio.create_task(svc._run(
+                    None, str(dest),
+                    {"type": "file", "chat_id": 1, "msg_id": 2}, jid))
+                svc.active[jid]["task"] = task
+                await asyncio.sleep(0.3)  # in the 15s retry sleep
+                await svc._cancel(None, jid, quiet=True)
+                self.assertEqual(svc.store.get_state(jid), "cancelled")
+                self.assertFalse(part.exists())
+                self.assertFalse(side.exists())
+                svc.store.close()
+            finally:
+                botmod.DOWNLOADERS["file"] = orig
+
+    async def test_panel_cancel_during_retry_sleep_cleans_partials(self):
+        import asyncio
+
+        import pulse.bot as botmod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            part = dest / "Movie (2024).mkv.part"
+
+            async def failing(ctx):
+                part.write_bytes(b"x" * 100)
+                ctx.store.patch_meta(ctx.job_id, name="Movie (2024).mkv")
+                raise RuntimeError("stream boom")
+
+            orig = botmod.DOWNLOADERS["file"]
+            botmod.DOWNLOADERS["file"] = failing
+            try:
+                svc, _ = self._service(tmp)
+                jid = svc.store.enqueue(
+                    {"type": "file", "chat_id": 1, "msg_id": 2}, str(dest))
+                svc.active[jid] = {"cancelled": False, "paused": False}
+                task = asyncio.create_task(svc._run(
+                    None, str(dest),
+                    {"type": "file", "chat_id": 1, "msg_id": 2}, jid))
+                svc.active[jid]["task"] = task
+                await asyncio.sleep(0.3)
+                svc.store.request_cancel(jid)  # panel path, no task cancel
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                self.assertEqual(svc.store.get_state(jid), "cancelled")
+                self.assertFalse(part.exists())
+                svc.store.close()
+            finally:
+                botmod.DOWNLOADERS["file"] = orig
+
+    async def test_cancel_during_worker_message_recovery(self):
+        import asyncio
+        from collections import deque
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            svc, replies = self._service(tmp)
+            meta = {"type": "file", "chat_id": 1, "msg_id": 2}
+            jid = svc.store.enqueue(meta, str(dest))
+            svc.queue = deque([(None, str(dest), meta, jid)])
+            svc._known_pending_ids = {jid}
+            svc._queue_event = asyncio.Event()
+
+            async def slow_get(chat_id, ids=None):
+                await asyncio.sleep(0.6)
+                return SimpleNamespace(id=2)
+
+            svc.tg = SimpleNamespace(get_messages=slow_get)
+            ran = []
+
+            async def fake_run(event, d, m, j):
+                ran.append(j)
+
+            svc._run = fake_run
+            worker = asyncio.create_task(svc._worker(0))
+            await asyncio.sleep(0.15)  # popped, awaiting get_messages
+            await svc._cancel(None, jid, quiet=False)
+            self.assertFalse(any("not found" in r for r in replies))
+            await asyncio.sleep(0.8)
+            self.assertEqual(ran, [])  # job must not run after cancel
+            self.assertEqual(svc.store.get_state(jid), "cancelled")
+            svc._stopping = True
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+            svc.store.close()
+
+    async def test_pause_during_worker_message_recovery(self):
+        import asyncio
+        from collections import deque
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            svc, _ = self._service(tmp)
+            meta = {"type": "file", "chat_id": 1, "msg_id": 2}
+            jid = svc.store.enqueue(meta, str(dest))
+            svc.queue = deque([(None, str(dest), meta, jid)])
+            svc._known_pending_ids = {jid}
+            svc._queue_event = asyncio.Event()
+
+            async def slow_get(chat_id, ids=None):
+                await asyncio.sleep(0.4)
+                return SimpleNamespace(id=2)
+
+            svc.tg = SimpleNamespace(get_messages=slow_get)
+            seen = []
+
+            async def fake_run(event, d, m, j):
+                seen.append((m.get("paused"),
+                             svc.active[j]["paused"]))
+
+            svc._run = fake_run
+            worker = asyncio.create_task(svc._worker(0))
+            await asyncio.sleep(0.15)
+            await svc._control_one(None, "pause", jid, quiet=True)
+            await asyncio.sleep(0.6)
+            self.assertEqual(seen, [(True, True)])
+            self.assertTrue(svc.store.get(jid)["meta"].get("paused"))
+            svc._stopping = True
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+            svc.store.close()
