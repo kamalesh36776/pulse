@@ -186,6 +186,46 @@ class TestPanel240(unittest.TestCase):
                 pass  # entering the client runs the lifespan
         self.assertEqual(applied, [123])
 
+    def test_panel_cancel_captures_paths_and_deletes_partials(self):
+        # 2.4.2: panel cancel used to aria.remove(gid) first, after
+        # which nobody could learn the file paths — partials survived.
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from pulse.jobs import JobStore
+
+        dest = self.settings.library_root / "movies"
+        partial = dest / "Movie.2024.mkv"
+        partial.write_bytes(b"x" * 100)
+        Path(str(partial) + ".aria2").write_bytes(b"ctrl")
+        store = JobStore(self.settings.jobs_db)
+        job_id = store.enqueue(
+            {"type": "magnet", "url": "magnet:?x", "gid": "abc",
+             "files": [str(partial)]}, str(dest))
+        store.set_state(job_id, "running")
+        store.close()
+        calls = []
+
+        class FakeAria:
+            def __init__(self, *a, **k):
+                pass
+
+            def get(self, gid):
+                calls.append(("get", gid))
+                return SimpleNamespace(
+                    files=[SimpleNamespace(path=str(partial))])
+
+            def remove(self, gid, files=False):
+                calls.append(("remove", gid, files, partial.exists()))
+
+        with mock.patch("pulse.web.Aria2", FakeAria):
+            resp = self.client.post(f"/api/job/{job_id}/cancel")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(calls[0], ("get", "abc"))  # paths before removal
+        self.assertEqual(calls[1], ("remove", "abc", True, True))
+        self.assertFalse(partial.exists())
+        self.assertFalse(Path(str(partial) + ".aria2").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
