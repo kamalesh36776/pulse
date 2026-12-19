@@ -6,6 +6,43 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-19
+
+### Fixed
+- Silent corruption: a kill between ftruncate(total) and the first
+  sidecar write left a full-size zero-filled .part with no bitmap,
+  which resume honoured as a complete legacy prefix and renamed to
+  "Complete". The sidecar is now written before ftruncate, and a
+  legacy prefix is only honoured when the .part is shorter than
+  the file.
+- gdown downloads run in a per-job temp subfolder and move out on
+  success; cancel/success no longer deletes or renames other
+  concurrent jobs' new files in the same destination.
+- Cancelling an aria2 job (bot or panel) captures file paths
+  before removing the GID and deletes partials + .aria2 controls;
+  removal-first left the watcher unable to learn the paths, so
+  partials survived. Panel raw-GID cancel cleans up the same way.
+- Pause pressed before the aria2 GID exists, or during magnet
+  metadata, is now enforced by the watcher on the current GID
+  (including after the metadata follow). GID updates use
+  patch_meta instead of a stale full-meta write that clobbered the
+  persisted paused flag.
+- Cancel during the 15s retry sleep (bot or panel) deletes the
+  job's partial files instead of leaving them behind.
+- Cancel/pause during worker message recovery is no longer
+  "not found" with the job running anyway: the job is registered
+  active before the recovery await.
+- Sidecar bitmap saves are throttled (every 2s / 64 chunks, forced
+  on pause/cancel/error) instead of a full rewrite after every
+  512 KiB chunk.
+- Renaming: a year in the title no longer wins over the release
+  year ("1917.2019" -> "1917 (2019)", "1917" stays "1917");
+  language words are only stripped trailing, so "The English
+  Patient" keeps its title; subtitle matching escapes glob
+  metacharacters ("Show [1080p]..." no longer orphans subtitles);
+  filenames are capped at 245 bytes (UTF-8 safe, suffix/extension
+  kept) so .part/.part.json always fit the 255-byte limit.
+
 ## [2.4.1] - 2026-12-17
 
 ### Fixed
