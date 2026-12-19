@@ -17,7 +17,7 @@ from typing import Any
 from .aria2_client import Aria2, ensure_aria2_daemon
 from .commands import HELP_TEXT, classify_url, parse_message
 from .config import Settings, parse_channel_ids
-from .downloaders import DOWNLOADERS, JobContext, check_disk
+from .downloaders import DOWNLOADERS, JobContext, check_disk, cleanup_cancelled_job
 from .format import bar, card, eta_str, human_size, md_escape
 from .jobs import JobStore
 
@@ -386,18 +386,32 @@ class BotService:
             if self._stopping or not self.queue:
                 continue
             event, dest, meta, job_id = self.queue.popleft()
-            if event is None and meta.get("chat_id") and meta.get("msg_id"):
-                try:
-                    event = await self.tg.get_messages(
-                        meta["chat_id"], ids=meta["msg_id"]
-                    )
-                except Exception as exc:
-                    log.warning("Job #%s: message recovery failed: %s", job_id, exc)
-            task = asyncio.create_task(self._run(event, dest, meta, job_id))
-            self.active[job_id] = {"task": task, "cancelled": False,
+            # Register active BEFORE the get_messages await: in that
+            # window the job was neither queued nor active, so
+            # cancel/pause said "not found" and the job ran anyway.
+            self.active[job_id] = {"task": None, "cancelled": False,
                                    "db_id": job_id,
                                    "paused": bool(meta.get("paused"))}
             try:
+                if event is None and meta.get("chat_id") and meta.get("msg_id"):
+                    try:
+                        event = await self.tg.get_messages(
+                            meta["chat_id"], ids=meta["msg_id"]
+                        )
+                    except Exception as exc:
+                        log.warning("Job #%s: message recovery failed: %s",
+                                    job_id, exc)
+                info = self.active[job_id]
+                if info.get("cancelled") or \
+                        self.store.get_state(job_id) == "cancel-requested":
+                    self.store.set_state(job_id, "cancelled")
+                    continue
+                # A pause pressed during recovery must survive
+                # start_pending's meta write in _run.
+                if info.get("paused"):
+                    meta = {**meta, "paused": True}
+                task = asyncio.create_task(self._run(event, dest, meta, job_id))
+                info["task"] = task
                 await task
             except asyncio.CancelledError:
                 if self._stopping:
@@ -405,6 +419,23 @@ class BotService:
             finally:
                 self.active.pop(job_id, None)
                 self._cards.pop(job_id, None)
+
+    def _cleanup_if_user_cancelled(self, ctx: JobContext, dest: str,
+                                   job_id: int) -> None:
+        """Delete partials for an explicit user cancel, at any stage.
+
+        The downloader cleans up after itself when it sees the
+        cancel; this covers stages it cannot (retry sleep, a GID
+        removed externally). Idempotent; shutdown keeps partials.
+        """
+        if not ctx.user_cancelled():
+            return
+        job = self.store.get(job_id)
+        merged = {**ctx.meta, **((job or {}).get("meta") or {})}
+        for key in ("gid", "files"):  # ctx may hold the newest GID
+            if ctx.meta.get(key):
+                merged[key] = ctx.meta[key]
+        cleanup_cancelled_job(getattr(self, "aria", None), dest, merged)
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
         downloader = DOWNLOADERS.get(meta.get("type", ""))
@@ -429,28 +460,44 @@ class BotService:
                 await downloader(ctx)
                 return
             except asyncio.CancelledError:
-                current_state = self.store.get_state(job_id)
-                if self._stopping and current_state != "cancel-requested":
+                if self._stopping and not ctx.user_cancelled():
                     # Leave it recoverable: restart re-queues pending jobs.
                     self.store.set_state(job_id, "pending")
                 else:
+                    self._cleanup_if_user_cancelled(ctx, dest, job_id)
                     self.store.set_state(job_id, "cancelled")
                 raise
             except Exception as exc:
                 if ctx.cancelled():
+                    self._cleanup_if_user_cancelled(ctx, dest, job_id)
                     self.store.set_state(job_id, "cancelled")
                     raise asyncio.CancelledError() from exc
                 log.warning("Job #%s attempt %s/%s: %s",
                             job_id, attempt, self.settings.max_retries, exc)
                 if attempt < self.settings.max_retries:
-                    err_msg = await self.reply(
-                        event,
-                        f"⚠️ **Job `#{job_id}` error** "
-                        f"(attempt {attempt}/{self.settings.max_retries})\n"
-                        f"`{md_escape(exc)}`\nRetrying in 15s...",
-                    )
-                    self._delete_later(err_msg, 10)
-                    await asyncio.sleep(15)
+                    try:
+                        err_msg = await self.reply(
+                            event,
+                            f"⚠️ **Job `#{job_id}` error** "
+                            f"(attempt {attempt}/{self.settings.max_retries})\n"
+                            f"`{md_escape(exc)}`\nRetrying in 15s...",
+                        )
+                        self._delete_later(err_msg, 10)
+                        # Sleep in slices: a cancel landing here (bot
+                        # task-cancel or panel cancel-requested) used
+                        # to leave the partial files behind, because
+                        # no downloader was running to clean up.
+                        for _ in range(30):
+                            await asyncio.sleep(0.5)
+                            if ctx.cancelled():
+                                raise asyncio.CancelledError()
+                    except asyncio.CancelledError:
+                        if self._stopping and not ctx.user_cancelled():
+                            self.store.set_state(job_id, "pending")
+                        else:
+                            self._cleanup_if_user_cancelled(ctx, dest, job_id)
+                            self.store.set_state(job_id, "cancelled")
+                        raise
                 else:
                     self.store.set_state(job_id, "failed")
                     fail_msg = await self.reply(event, card("❌", "Failed", job_id, [
@@ -614,12 +661,11 @@ class BotService:
                            "(queued jobs start automatically)."), 10)
             return
         info["paused"] = action == "pause"
-        # Persist so a bot restart keeps the job paused.
+        # Persist so a bot restart keeps the job paused. patch_meta
+        # merges, so a concurrent gid/progress update is not clobbered
+        # by a stale full-meta write.
         try:
-            job = self.store.get(job_id)
-            if job:
-                meta = dict(job["meta"]); meta["paused"] = info["paused"]
-                self.store.set_state(job_id, job["state"], meta)
+            self.store.patch_meta(job_id, paused=info["paused"])
         except Exception as exc:
             log.warning("Could not persist pause state: %s", exc)
         gid = info.get("gid")
@@ -651,21 +697,33 @@ class BotService:
         if info is not None:
             info["cancelled"] = True
             info["paused"] = False
-            if info.get("gid"):
-                self.aria.remove(info["gid"])
+            # Do NOT aria.remove() here: removing the GID first left
+            # the watcher unable to learn its file paths, so partials
+            # survived. The watcher captures paths, then removes;
+            # the fallback below covers a stuck/absent watcher.
             process = info.get("process")
             if process is not None:
                 try:
+                    import signal as _signal
+                    process.send_signal(_signal.SIGCONT)  # un-pause so it can die
                     process.terminate()
                     await asyncio.sleep(0.5)
                     process.kill()
-                except ProcessLookupError:
+                except (ProcessLookupError, OSError):
                     pass
-            info["task"].cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(info["task"]), timeout=3.0)
-            except (TimeoutError, asyncio.CancelledError):
-                pass
+            task = info.get("task")  # None during message recovery
+            if task is not None:
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
+            job = self.store.get(target)
+            if job:
+                meta = dict(job["meta"])
+                if info.get("gid"):
+                    meta["gid"] = info["gid"]
+                cleanup_cancelled_job(getattr(self, "aria", None), job["dest"], meta)
             self.store.set_state(target, "cancelled")
             if not quiet:
                 self._delete_later(await self.reply(
