@@ -768,6 +768,115 @@ class Test242RenameFixes(unittest.TestCase):
         self.assertTrue(uni.endswith(" (2024).mkv"))
 
 
+class Test243RenameFixes(unittest.TestCase):
+    def test_movie_release_number_is_not_an_episode(self):
+        # Live case 2026-12-19: this landed as "... - S01E192.mkv".
+        self.assertEqual(
+            smart_rename(
+                "Ramayana.2026.Tamil.HQ.WEB-DL.DD+5.1.-.192.mkv"),
+            "Ramayana (2026).mkv")
+        self.assertEqual(
+            smart_rename("Movie.2024.Hindi.DDP5.1.-.320.mkv"),
+            "Movie (2024).mkv")
+        # Year but no release tags: still an anime episode.
+        self.assertEqual(smart_rename("Naruto 2002 - 192.mkv"),
+                         "Naruto 2002 - S01E192.mkv")
+        self.assertEqual(
+            smart_rename("[SubsPlease] Frieren - 07 [1080p].mkv"),
+            "Frieren - S01E07.mkv")
+        # Explicit episode markers always win.
+        self.assertEqual(
+            smart_rename("Ramayana.2026.Tamil.S01E192.mkv"),
+            "Ramayana 2026 - S01E192.mkv")
+
+    def test_three_digit_episode_folder_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Show.S01E192.720p.mkv").write_bytes(b"x")
+            renamed = rename_media_files(
+                [root / "Show.S01E192.720p.mkv"], root)
+            self.assertEqual(renamed, ["Show - S01E192.mkv"])
+            self.assertTrue(
+                (root / "Show" / "Season 01" / "Show - S01E192.mkv")
+                .exists())
+
+
+class Test243MkvTitles(unittest.TestCase):
+    # Shape of `mkvmerge -J` for the live Ramayana file: every
+    # track title was the release site, audio is Tamil twice.
+    TRACKS = [
+        {"id": 0, "type": "video", "codec": "AVC/H.264",
+         "properties": {"number": 1, "language": "und",
+                        "track_name": "www.5MovieRulz.company"}},
+        {"id": 1, "type": "audio", "codec": "E-AC-3",
+         "properties": {"number": 2, "language": "tam",
+                        "audio_channels": 6,
+                        "track_name": "www.5MovieRulz.company"}},
+        {"id": 2, "type": "audio", "codec": "AAC",
+         "properties": {"number": 3, "language": "tam",
+                        "audio_channels": 2,
+                        "track_name": "www.5MovieRulz.company"}},
+        {"id": 3, "type": "subtitles", "codec": "SubRip/SRT",
+         "properties": {"number": 4, "language": "eng",
+                        "track_name": "www.5MovieRulz.company"}},
+    ]
+
+    def test_plan_clean_titles(self):
+        from pulse.mkvmeta import plan_track_titles
+        self.assertEqual(
+            plan_track_titles(self.TRACKS, "Ramayana (2026)"),
+            {0: "Ramayana (2026)", 1: "Tamil 5.1",
+             2: "Tamil 2.0", 3: "English"})
+
+    def test_unique_language_stays_bare(self):
+        from pulse.mkvmeta import plan_track_titles
+        tracks = [
+            {"id": 0, "type": "video", "codec": "AVC",
+             "properties": {"number": 1, "language": "und"}},
+            {"id": 1, "type": "audio", "codec": "AC-3",
+             "properties": {"number": 2, "language": "tel",
+                            "audio_channels": 6}},
+            {"id": 2, "type": "audio", "codec": "AAC",
+             "properties": {"number": 3, "language": "und",
+                            "audio_channels": 2}},
+        ]
+        self.assertEqual(plan_track_titles(tracks, "Movie (2024)"),
+                         {0: "Movie (2024)", 1: "Telugu", 2: "Audio"})
+
+    def test_mkvpropedit_args(self):
+        from pulse.mkvmeta import build_mkvpropedit_args
+        args = build_mkvpropedit_args(
+            "/library/movies/Ramayana (2026)/Ramayana (2026).mkv",
+            {"tracks": self.TRACKS}, "Ramayana (2026)")
+        self.assertEqual(args[:7], [
+            "mkvpropedit",
+            "/library/movies/Ramayana (2026)/Ramayana (2026).mkv",
+            "--edit", "info", "--set", "title=Ramayana (2026)",
+            "--tags"])
+        self.assertIn("all:", args)
+        self.assertIn("track:@2", args)
+        self.assertIn("name=Tamil 5.1", args)
+        self.assertIn("name=English", args)
+        self.assertNotIn("5MovieRulz", " ".join(args))
+
+    def test_clean_title_keeps_year_strips_collision(self):
+        from pulse.mkvmeta import clean_title_for
+        self.assertEqual(clean_title_for("Ramayana (2026)"),
+                         "Ramayana (2026)")
+        self.assertEqual(clean_title_for("Movie (2024) (2)"),
+                         "Movie (2024)")
+        self.assertEqual(clean_title_for("Show - S01E07 (2)"),
+                         "Show - S01E07")
+
+    def test_clean_never_raises_on_junk(self):
+        from pulse.mkvmeta import clean_mkv_titles
+        with tempfile.TemporaryDirectory() as tmp:
+            junk = Path(tmp) / "Movie (2024).mkv"
+            junk.write_bytes(b"not a matroska file")
+            self.assertFalse(clean_mkv_titles(junk))
+            self.assertFalse(clean_mkv_titles(Path(tmp) / "x.mp4"))
+
+
 class Test242DownloadFixes(unittest.IsolatedAsyncioTestCase):
     def _ctx(self, tmp, dest, tg=None, store=None, aria=None, total=None,
              active=None, meta=None, job_id=1):
@@ -1291,3 +1400,17 @@ class Test242BotFixes(unittest.IsolatedAsyncioTestCase):
             except asyncio.CancelledError:
                 pass
             svc.store.close()
+
+
+class Test243FloodWait(unittest.TestCase):
+    def test_flood_wait_seconds(self):
+        from pulse.downloaders import flood_wait_seconds
+
+        class FloodWaitError(Exception):
+            def __init__(self, seconds):
+                self.seconds = seconds
+
+        self.assertEqual(flood_wait_seconds(FloodWaitError(300)), 300.0)
+        self.assertEqual(flood_wait_seconds(FloodWaitError(0)), 0.0)
+        self.assertIsNone(flood_wait_seconds(RuntimeError("boom")))
+        self.assertIsNone(flood_wait_seconds(FloodWaitError("soon")))
