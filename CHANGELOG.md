@@ -6,6 +6,15 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.4.4] - 2026-12-19
+
+### Changed
+- aria2 torrent tuning: `bt-request-peer-speed-limit` 0 -> 100K
+  (0 disabled slow-torrent peer expansion), geom piece selector,
+  mmap, 256M disk cache, falloc file allocation, overall upload
+  capped at 1M so torrent upload cannot saturate the uplink and
+  choke downloads, and five more public trackers.
+
 ## [2.4.3] - 2026-12-19
 
 ### Added
