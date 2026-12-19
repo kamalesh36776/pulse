@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import logging
 import re
 import time
@@ -15,9 +16,17 @@ _RE_NOISE = re.compile(
     r"|hdrip|1080p|720p|480p|2160p|4k|uhd|hevc|x264|x265|h264|h265"
     r"|avc|aac|ac3|dts|dd5?\.?1|atmos|truehd|10bit|hdr|sdr|remux"
     r"|proper|repack|yts|yify|rarbg|ettv|psa|ntb|evo|sparks"
-    r"|hq|hd|fullhd|web|amzn|nf|dsnp|hmax|atvp|dual|multi|audio|subbed|dubbed"
-    r"|tamil|telugu|hindi|malayalam|kannada|english|esubs|msubs|subs"
+    r"|hq|hd|fullhd|web|amzn|nf|dsnp|hmax|atvp"
     r"|predvd|dvdscr|cam|ts|tc|sample|uncut|extended|directors|cut)\b",
+    re.IGNORECASE,
+)
+# Language/track words are only release noise at the END of a title
+# ("Movie Tamil", "Movie Dual Audio"); mid-title they can be the
+# title itself ("The English Patient"), so they are stripped
+# trailing-only, and never when that would empty the title.
+_RE_TRAILING_NOISE = re.compile(
+    r"\s+(?:tamil|telugu|hindi|malayalam|kannada|english|esubs|msubs"
+    r"|subs|subbed|dubbed|dual|multi|audio)$",
     re.IGNORECASE,
 )
 _RE_YEAR = re.compile(r"\b(19|20)\d{2}\b")
@@ -38,6 +47,31 @@ MEDIA_EXT_RE = re.compile(
     r"\.(mkv|mp4|avi|mov|m4v|wmv|flv|ts|webm|mp3|flac|aac|m4a)$", re.IGNORECASE
 )
 _UNSAFE_CHARS = re.compile(r'[\[\]{}<>:"/\\|?*\x00-\x1f]')
+# Filesystem components cap at 255 bytes. Leave room for the
+# ".part.json" sidecar suffix (10 bytes) so a download in progress
+# can always create its .part and sidecar next to the final name.
+MAX_FILENAME_BYTES = 245
+_RE_KEEP_SUFFIX = re.compile(
+    r"^(?P<title>.*?)(?P<suffix> - S\d{2}E\d{2}(?:-E\d{2})?"
+    r"| \(\d{4}\)| \(\d+\))?(?P<ext>\.[A-Za-z0-9]{1,10})?$"
+)
+
+
+def truncate_filename(name: str, max_bytes: int = MAX_FILENAME_BYTES) -> str:
+    """Cap ``name`` at ``max_bytes`` UTF-8 bytes, keeping the
+    extension and any year/episode/collision suffix intact."""
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+    match = _RE_KEEP_SUFFIX.match(name)
+    title = match.group("title") if match else name
+    suffix = (match.group("suffix") or "") if match else ""
+    ext = (match.group("ext") or "") if match else ""
+    budget = max_bytes - len((suffix + ext).encode("utf-8"))
+    if budget < 1:  # suffix+ext alone overflow: drop the suffix
+        suffix, budget = "", max_bytes - len(ext.encode("utf-8"))
+    cut = title.encode("utf-8")[:budget].decode("utf-8", "ignore")
+    cut = cut.strip(" ._-\t") or f"download_{int(time.time())}"
+    return cut + suffix + ext
 
 
 def smart_rename(raw: str | None) -> str:
@@ -74,8 +108,15 @@ def smart_rename(raw: str | None) -> str:
         # "Title - 07" is an episode; "Title - 2024" is a year, not ep 2024.
         if cand and int(cand.group(1)) < 1000:
             anime_match = cand
-    year_match = (_RE_YEAR.search(stem)
-                  if not (ep_match or ep_only or multi_match or anime_match) else None)
+    year_match = None
+    if not (ep_match or ep_only or multi_match or anime_match):
+        # The release year is the LAST year in the name, not the
+        # first: titles can start with a year ("1917.2019.1080p",
+        # "2001.A.Space.Odyssey.1968"). A lone year with nothing
+        # before it is the title itself ("1917.mkv"), not a suffix.
+        years = list(_RE_YEAR.finditer(stem))
+        if years and stem[: years[-1].start()].strip(" ._-()"):
+            year_match = years[-1]
 
     if multi_match:
         raw_title = stem[: multi_match.start()]
@@ -102,6 +143,11 @@ def smart_rename(raw: str | None) -> str:
     title = re.sub(r"[()]+", " ", title)
     title = re.sub(r"\s+", " ", title).strip(" ._-\t")
     title = re.sub(r"\s*[-–—]\s*", " - ", title).strip(" -")
+    while True:  # trailing language/track noise, never emptying
+        stripped = _RE_TRAILING_NOISE.sub("", title).strip(" -")
+        if stripped == title or not stripped:
+            break
+        title = stripped
     if not title:
         title = f"download_{int(time.time())}"
 
@@ -111,7 +157,7 @@ def smart_rename(raw: str | None) -> str:
         name = f"{title} {suffix}"
     else:
         name = title
-    return name + ext
+    return truncate_filename(name + ext)
 
 
 def safe_join(dest: str | Path, filename: str) -> Path:
@@ -175,15 +221,20 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
             if target.exists():
                 base, ext = target.stem, target.suffix
                 index = 2
-                while target.with_name(f"{base} ({index}){ext}").exists():
+                while target.with_name(truncate_filename(
+                        f"{base} ({index}){ext}")).exists():
                     index += 1
-                target = target.with_name(f"{base} ({index}){ext}")
+                target = target.with_name(
+                    truncate_filename(f"{base} ({index}){ext}"))
             path.rename(target)
             for sub_ext in (".srt", ".ass", ".vtt", ".sub"):
-                for sub in path.parent.glob(f"{path.stem}*{sub_ext}"):
+                # Escape glob metachars: a stem like "Show [1080p]..."
+                # otherwise matches nothing and orphans subtitles.
+                for sub in path.parent.glob(
+                        f"{glob.escape(path.stem)}*{sub_ext}"):
                     lang = sub.stem[len(path.stem):].strip(" ._-")
-                    sub_target = target.with_name(
-                        target.stem + (f".{lang}" if lang else "") + sub_ext)
+                    sub_target = target.with_name(truncate_filename(
+                        target.stem + (f".{lang}" if lang else "") + sub_ext))
                     if not sub_target.exists():
                         sub.rename(sub_target)
             renamed.append(target.name)
