@@ -35,7 +35,7 @@ if ! pgrep -x aria2c >/dev/null 2>&1; then
     --max-connection-per-server=16
     --split=16
     --min-split-size=1M
-    --file-allocation=none
+    --file-allocation=falloc
     --seed-time=0
     --seed-ratio=0.0
     --bt-save-metadata=false
@@ -46,15 +46,18 @@ if ! pgrep -x aria2c >/dev/null 2>&1; then
     --enable-peer-exchange=true
     --bt-enable-lpd=true
     --bt-max-peers=200
-    --bt-request-peer-speed-limit=0
+    --bt-request-peer-speed-limit=100K
+    --stream-piece-selector=geom
+    --enable-mmap=true
     --bt-tracker-connect-timeout=10
     --bt-tracker-timeout=10
     --bt-detach-seed-only=true
     --bt-hash-check-seed=false
-    --disk-cache=64M
+    --disk-cache=256M
     --async-dns=true
     --max-overall-download-limit=0
-    --bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.moeking.me:6969/announce
+    --max-overall-upload-limit=1M
+    --bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.moeking.me:6969/announce,udp://tracker.tiny-vps.com:6969/announce,udp://open.demonii.com:1337/announce,udp://tracker.coppersurfer.tk:6969/announce,https://tracker.tamersunion.org:443/announce,udp://tracker.bittor.pw:1337/announce
     --save-session="${LOG_DIR}/aria2.session"
     --save-session-interval=30
   )
