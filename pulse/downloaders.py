@@ -22,7 +22,7 @@ from typing import Any
 
 from . import jellyfin as jellyfin_mod
 from .format import bar, card, eta_str, human_size, md_escape
-from .rename import rename_media_files, safe_join, smart_rename
+from .rename import rename_media_files, safe_join, smart_rename, truncate_filename
 
 log = logging.getLogger(__name__)
 
@@ -148,7 +148,10 @@ class JobContext:
     env: dict[str, str] = field(default_factory=dict)
 
     def paused(self) -> bool:
-        return bool(self.active.get(self.job_id, {}).get("paused"))
+        info = self.active.get(self.job_id)
+        if info is not None:  # live registry is authoritative
+            return bool(info.get("paused"))
+        return bool(self.meta.get("paused"))
 
     def user_cancelled(self) -> bool:
         """True only for an explicit user cancel (not bot shutdown)."""
@@ -204,6 +207,44 @@ def _delete_partial_files(paths, dest: str) -> int:
     return removed
 
 
+def cleanup_cancelled_job(aria: Any, dest: str, meta: dict) -> int:
+    """Delete a user-cancelled job's partials, whatever stage it died at.
+
+    Covers the windows the downloaders' own cleanup cannot reach:
+    cancel during the retry sleep, a watcher that never got to run,
+    or an aria2 GID removed externally. File paths are captured from
+    aria2 (falling back to the paths persisted in meta) BEFORE the
+    GID is removed — after removal aria2 can no longer report them,
+    which is how partials used to survive cancellation. Idempotent.
+    """
+    removed = 0
+    gid = (meta or {}).get("gid")
+    if gid and aria is not None:
+        paths = []
+        try:
+            paths = [f.path for f in aria.get(gid).files]
+        except Exception:
+            paths = list(meta.get("files") or [])
+        try:
+            aria.remove(gid, files=True)
+        except Exception as exc:
+            log.debug("aria2 remove during cancel cleanup failed: %s", exc)
+        removed += _delete_partial_files(paths, dest)
+    tmp = (meta or {}).get("gdown_tmp")
+    if tmp:  # per-job gdown temp folder, only ever ours to delete
+        tmp_path = Path(str(tmp))
+        if tmp_path.name.startswith(".pulse-gdown-") and \
+                tmp_path.resolve().parent == Path(dest).resolve():
+            shutil.rmtree(tmp_path, ignore_errors=True)
+    name = (meta or {}).get("name")
+    if name and (meta or {}).get("type") in (None, "file"):
+        # Telegram-file partial: <name>.part + bitmap sidecar
+        part = Path(dest) / (Path(str(name)).name + ".part")
+        removed += _delete_partial_files(
+            [part, part.with_name(part.name + ".json")], dest)
+    return removed
+
+
 async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                        icon: str, title: str) -> None:
     """Follow an aria2 download to completion, updating card + DB progress."""
@@ -212,7 +253,45 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
     last_ui = 0.0
     poll_interval = 2.0  # adaptive: fast while resolving, slower while transferring
     dest_name = Path(ctx.dest).name
+    # Captured before any aria2 removal, starting with the download
+    # object itself: a GID removed externally before the first poll
+    # must not strand its partial files.
     try:
+        known_paths: list[str] = [f.path for f in download.files]
+    except Exception:
+        known_paths = []
+    if known_paths:
+        ctx.meta["files"] = known_paths
+    pause_applied: bool | None = None  # what we last set on this GID
+
+    def enforce_pause() -> None:
+        """Apply the job's paused flag to the CURRENT gid.
+
+        Pause pressed before the GID existed (or during magnet
+        metadata, before the follow to the real GID) used to be lost:
+        _control_one had no GID to pause and nothing re-applied it.
+        Only transitions we own are enforced, so a GID paused
+        directly from the panel is not force-resumed here.
+        """
+        nonlocal pause_applied
+        want = ctx.paused()
+        if want and pause_applied is not True:
+            try:
+                ctx.aria.pause(gid)
+                pause_applied = True
+            except Exception as exc:
+                log.debug("aria2 pause job #%s gid %s: %s",
+                          ctx.job_id, gid, exc)
+        elif not want and pause_applied is True:
+            try:
+                ctx.aria.resume(gid)
+                pause_applied = False
+            except Exception as exc:
+                log.debug("aria2 resume job #%s gid %s: %s",
+                          ctx.job_id, gid, exc)
+
+    try:
+        enforce_pause()
         while True:
             # Sleep in short slices so cancellation stays responsive
             # without busy-polling the aria2 RPC.
@@ -243,13 +322,27 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
 
             # Magnet metadata completes first under its own GID, followed by
             # the real download GID. Follow it and persist for restart resume.
+            try:
+                paths_now = [f.path for f in current.files]
+                if paths_now:
+                    known_paths = paths_now
+                    ctx.meta["files"] = paths_now
+            except Exception:
+                pass
+            enforce_pause()
+
             follow_ids = getattr(current, "followed_by_ids", None) or []
             if follow_ids:
                 gid = follow_ids[0]
                 ctx.meta["gid"] = gid
-                ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+                # patch_meta, not set_state(full meta): the in-memory
+                # meta is stale and would clobber a persisted paused
+                # flag (and progress) written since the job started.
+                ctx.store.patch_meta(ctx.job_id, gid=gid)
                 if ctx.job_id in ctx.active:
                     ctx.active[ctx.job_id]["gid"] = gid
+                pause_applied = None  # new GID: re-apply pause to it
+                enforce_pause()
                 continue
 
             is_metadata = bool(getattr(current, "is_metadata", False))
@@ -311,17 +404,18 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                 await ctx.edit(msg, card(icon, title, ctx.job_id, rows))
                 ctx.store.patch_meta(
                     ctx.job_id, name=getattr(current, "name", ""), gid=gid,
+                    files=known_paths,
                     progress=round(pct, 1), done_bytes=current.completed_length,
                     total_bytes=current.total_length, speed=speed,
                 )
     except asyncio.CancelledError:
-        try:
-            paths = [f.path for f in ctx.aria.get(gid).files]
-        except Exception:
-            paths = []
         if ctx.user_cancelled():
-            ctx.aria.remove(gid, files=True)
-            removed = _delete_partial_files(paths, ctx.dest)
+            # Paths first, removal second (cleanup_cancelled_job):
+            # once the GID is removed aria2 cannot report its files.
+            # known_paths/meta cover a GID already removed externally.
+            meta = {**ctx.meta, "gid": gid,
+                    "files": known_paths or ctx.meta.get("files") or []}
+            removed = cleanup_cancelled_job(ctx.aria, ctx.dest, meta)
         else:  # shutdown/restart: keep partials so it resumes
             removed = 0
         log.info("Job #%s cancelled; removed %d partial file(s)",
@@ -355,7 +449,7 @@ async def _resume_or_add(ctx: JobContext, msg: Any, icon: str, title: str,
             log.info("Job #%s: old GID unusable (%s); re-adding", ctx.job_id, exc)
     download = add()
     ctx.meta["gid"] = download.gid
-    ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+    ctx.store.patch_meta(ctx.job_id, gid=download.gid)
     if ctx.job_id in ctx.active:
         ctx.active[ctx.job_id]["gid"] = download.gid
     await _watch_aria2(ctx, msg, download, icon, title)
@@ -409,7 +503,7 @@ async def torrent_dl(ctx: JobContext) -> None:
         except FileNotFoundError:
             pass
     ctx.meta["gid"] = download.gid
-    ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+    ctx.store.patch_meta(ctx.job_id, gid=download.gid)
     if ctx.job_id in ctx.active:
         ctx.active[ctx.job_id]["gid"] = download.gid
     await _watch_aria2(ctx, msg, download, "🧲", "Torrent")
@@ -443,7 +537,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
                 extra_options={"load-cookies": str(cookies_file)},
             )
             ctx.meta["gid"] = download.gid
-            ctx.store.set_state(ctx.job_id, "running", ctx.meta)
+            ctx.store.patch_meta(ctx.job_id, gid=download.gid)
             if ctx.job_id in ctx.active:
                 ctx.active[ctx.job_id]["gid"] = download.gid
             await ctx.edit(msg, card("☁️", "Google Drive", ctx.job_id, [
@@ -461,14 +555,24 @@ async def gdrive_dl(ctx: JobContext) -> None:
         "_(Place `gdrive_cookies.txt` in bot dir for faster downloads)_",
     ]))
 
-    before = {str(p) for p in Path(ctx.dest).rglob("*") if p.is_file()}
+    # Per-job temp subfolder inside dest: everything gdown writes
+    # is unambiguously this job's. The old before/after diff of the
+    # whole destination renamed (on success) or deleted (on cancel)
+    # other concurrent jobs' new files in the same folder.
+    Path(ctx.dest).mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(
+        prefix=f".pulse-gdown-{ctx.job_id}-", dir=ctx.dest))
+    # Persisted so cancel cleanup can find it even if this process
+    # dies (panel cancel with the bot down).
+    ctx.store.patch_meta(ctx.job_id, gdown_tmp=str(tmp_dir))
     gdown_bin = shutil.which("gdown") or str(ctx.settings.data_dir / "venv/bin/gdown")
     try:
         process = await asyncio.create_subprocess_exec(
-            gdown_bin, "--fuzzy", url, "-O", ctx.dest + "/", "--quiet",
+            gdown_bin, "--fuzzy", url, "-O", str(tmp_dir) + "/", "--quiet",
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise RuntimeError(
             "gdown is not installed or not in PATH. Install via: pip install gdown"
         ) from exc
@@ -490,9 +594,22 @@ async def gdrive_dl(ctx: JobContext) -> None:
                         f"📂 `{dest_name}`", "⏳ gdown in progress...",
                     ]))
         if process.returncode == 0:
-            new_files = [p for p in Path(ctx.dest).rglob("*")
-                         if p.is_file() and str(p) not in before]
-            renamed = rename_media_files(new_files, ctx.dest)
+            moved = []
+            for path in sorted(tmp_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                target = Path(ctx.dest) / path.relative_to(tmp_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    index = 2
+                    while target.with_name(truncate_filename(
+                            f"{target.stem} ({index}){target.suffix}")).exists():
+                        index += 1
+                    target = target.with_name(truncate_filename(
+                        f"{target.stem} ({index}){target.suffix}"))
+                shutil.move(str(path), str(target))
+                moved.append(target)
+            rename_media_files(moved, ctx.dest)
             ctx.store.set_state(ctx.job_id, "done")
             await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
                 f"📂 `{dest_name}`",
@@ -510,16 +627,17 @@ async def gdrive_dl(ctx: JobContext) -> None:
             process.kill()
         except ProcessLookupError:
             pass
-        if ctx.user_cancelled():
-            new_files = [p for p in Path(ctx.dest).rglob("*")
-                         if p.is_file() and str(p) not in before]
-            _delete_partial_files(new_files, ctx.dest)
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
-            f"📂 `{dest_name}`", "🧹 Partial files cleared.",
+            f"📂 `{dest_name}`",
+            "🧹 Partial files cleared." if ctx.user_cancelled()
+            else "⏸ Interrupted — will retry after restart.",
         ]), force=True)
         ctx.delete_later(msg, 10)
         raise
-
+    finally:
+        # Only this job's temp folder; gdown has no resume here, so
+        # a partial in it is useless on retry/restart either way.
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 async def file_dl(ctx: JobContext) -> None:
     """Telegram document download: parallel segmented streams.
@@ -546,6 +664,9 @@ async def file_dl(ctx: JobContext) -> None:
     final = safe_join(ctx.dest, name)
     part = final.with_name(final.name + ".part")
     total = getattr(event.document, "size", 0) or 0
+    # Persist the name up front so cancel cleanup (e.g. during the
+    # retry sleep, before any progress patch) can find the .part.
+    ctx.store.patch_meta(ctx.job_id, name=name)
 
     if final.exists() and total and final.stat().st_size == total:
         ctx.store.set_state(ctx.job_id, "done")
@@ -583,7 +704,12 @@ async def file_dl(ctx: JobContext) -> None:
             log.warning("Job #%s: discarding untrusted sidecar %s",
                         ctx.job_id, sidecar.name)
             sidecar.unlink(missing_ok=True)
-    elif total and part.exists() and part.stat().st_size > 0:
+    elif total and part.exists() and 0 < part.stat().st_size < total:
+        # Legacy contiguous prefix — only when the .part is SHORTER
+        # than the file. A full-size .part with no sidecar is what a
+        # kill between ftruncate(total) and the first sidecar write
+        # leaves behind: zero-filled, not downloaded. Honouring it
+        # as a complete prefix renamed zeros to "Complete".
         legacy = min(part.stat().st_size // TG_CHUNK_SIZE, n_chunks)
         done = [i < legacy for i in range(n_chunks)]
     already = sum(chunk_bytes(i, total) for i, d in enumerate(done) if d)
@@ -597,15 +723,35 @@ async def file_dl(ctx: JobContext) -> None:
         ]))
     start = time.time()
     last_ui = 0.0
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
-    if total:
-        os.ftruncate(fd, total)
+    last_sidecar_save = 0.0
+    chunks_since_save = 0
 
-    def save_sidecar() -> None:
+    def save_sidecar(force: bool = False) -> None:
+        """Persist the bitmap, throttled: rewriting the full sidecar
+        after every 512 KiB chunk is O(n^2) on a large file. A kill
+        inside the throttle window only under-claims chunks (they
+        re-download), never over-claims. Pause/cancel/error force."""
+        nonlocal last_sidecar_save, chunks_since_save
+        if not total:
+            return
+        chunks_since_save += 1
+        now = time.time()
+        if not force and chunks_since_save < 64 \
+                and now - last_sidecar_save < 2.0:
+            return
         try:
             write_sidecar_atomic(sidecar, total, done, identity)
         except OSError:
             pass
+        last_sidecar_save = now
+        chunks_since_save = 0
+
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
+    if total:
+        # Sidecar BEFORE ftruncate: a kill in between must not leave
+        # a full-size zero .part with no bitmap to distrust it.
+        save_sidecar(force=True)
+        os.ftruncate(fd, total)
 
     async def progress() -> None:
         nonlocal last_ui
@@ -641,6 +787,8 @@ async def file_dl(ctx: JobContext) -> None:
                     request_size=TG_CHUNK_SIZE, limit=run_end - idx):
                 if ctx.cancelled():
                     raise asyncio.CancelledError()
+                if ctx.paused():
+                    save_sidecar(force=True)
                 while ctx.paused():
                     await asyncio.sleep(1)
                     if ctx.cancelled():
@@ -688,7 +836,7 @@ async def file_dl(ctx: JobContext) -> None:
         if ctx.user_cancelled():
             _delete_partial_files([part, sidecar], ctx.dest)
         else:
-            save_sidecar()
+            save_sidecar(force=True)
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
             f"📄 `{md_escape(name)}`",
             "🧹 Partial file cleared." if ctx.user_cancelled()
@@ -698,7 +846,7 @@ async def file_dl(ctx: JobContext) -> None:
         raise
     except Exception as exc:
         os.close(fd); fd = -1
-        save_sidecar()
+        save_sidecar(force=True)
         raise RuntimeError(f"Download stream error: {exc}") from exc
     finally:
         if fd != -1:
