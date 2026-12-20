@@ -6,6 +6,22 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-20
+
+### Added
+- Lite-Jellyseerr home (own files only): the panel now opens on a
+  Home view with a poster wall + recently added from your own
+  Jellyfin, library search, and live upload cards (%, speed, ETA,
+  pause/resume/cancel). Posters are proxied through the panel
+  (login required, cached, Jellyfin API key never reaches the
+  browser). No indexers, no Radarr/Sonarr, no TMDB, no new
+  container or port — files still come from you. If Jellyfin is
+  unconfigured or unreachable the home shows a setup hint and the
+  rest of the panel keeps working.
+- Panel pause/resume for jobs (`/api/job/<id>/pause|resume`):
+  writes the persisted paused flag the bot honours, so pausing
+  from the panel or Telegram stays in sync either way.
+
 ## [2.4.4] - 2026-12-19
 
 ### Changed
