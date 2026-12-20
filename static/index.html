@@ -4,7 +4,7 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
   <title>Pulse — Telegram Downloads</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5"/>
+  <link rel="stylesheet" href="/static/styles.css?v=6"/>
 </head>
 <body>
   <div id="gate" class="gate"></div>
@@ -18,7 +18,8 @@
         </div>
       </div>
       <nav>
-        <button data-view="overview" class="on">Overview</button>
+        <button data-view="home" class="on">Home</button>
+        <button data-view="overview">Overview</button>
         <button data-view="downloads">Downloads</button>
         <button data-view="library">Library</button>
         <button data-view="settings">Setup</button>
@@ -32,7 +33,7 @@
     </aside>
     <main>
       <header class="top">
-        <h1 id="title">Overview</h1>
+        <h1 id="title">Home</h1>
         <div class="top-actions">
           <button id="startBtn" class="primary">Start bot</button>
           <button id="stopBtn" class="danger">Stop</button>
@@ -41,7 +42,29 @@
       <p id="toast" class="toast hidden"></p>
       <p id="updateBanner" class="toast hidden"></p>
 
-      <section id="view-overview" class="view">
+            <section id="view-home" class="view">
+        <div class="home-hero">
+          <div>
+            <h2>Your library</h2>
+            <p class="hint">Posters and recently added from your Jellyfin. Files come from you — send a magnet, link or Telegram file and watch it land here.</p>
+          </div>
+          <div class="home-search">
+            <input id="homeQ" type="search" placeholder="Search your library…" aria-label="Search your library">
+          </div>
+        </div>
+        <div id="homeHero"></div>
+        <div class="card">
+          <h2>Uploads</h2>
+          <div id="homeJobs" class="list"></div>
+        </div>
+        <div class="card">
+          <h2 id="homeWallTitle">Recently added</h2>
+          <p class="hint" id="homeHint"></p>
+          <div id="posterWall" class="poster-wall"></div>
+        </div>
+      </section>
+
+      <section id="view-overview" class="view hidden">
         <div class="stats" id="stats"></div>
         <div class="card">
           <h2>Live speed</h2>
@@ -172,6 +195,6 @@
       </section>
     </main>
   </div>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>
