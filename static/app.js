@@ -174,18 +174,29 @@ function render(s) {
   const lib = s.library || {};
   const jf = s.jellyfin || {};
   const activeJobs = (s.jobs || []).filter(j => j.state === "running" || j.state === "pending");
+  const activeCount = activeJobs.length + (s.aria||[]).length;
   $("#stats").innerHTML = [
-    ["Bot", s.bot ? "Running" : "Stopped", s.bot ? "ok" : "bad"],
-    ["Telegram", s.telegram_session ? "Session saved" : "Login needed", s.telegram_session ? "ok" : "warn"],
-    ["Jellyfin", jf.ok ? jf.detail : jf.detail || "—", jf.ok ? "ok" : "bad"],
-    ["Library", lib.smb_serving || lib.smb_mounted ? "Sharing on LAN" : "Local /library", lib.smb_serving || lib.smb_mounted ? "ok" : "warn"],
-    ["Active", String(activeJobs.length + (s.aria||[]).length), ""],
-    ["Access", (s.security && s.security.bind) || "192.168.1.17:8787", "ok"],
-  ].map(([k,v,c]) => `<div class="stat"><span>${esc(k)}</span><b class="${esc(c)}">${esc(v)}</b></div>`).join("");
+    ["🤖", "Bot", s.bot ? "Running" : "Stopped", s.bot ? "Watching your channels" : "Start it from the top bar", s.bot ? "ok" : "bad"],
+    ["✈️", "Telegram", s.telegram_session ? "Session saved" : "Login needed", s.telegram_session ? "Signed in and ready" : "Finish setup to download", s.telegram_session ? "ok" : "warn"],
+    ["🎬", "Jellyfin", jf.ok ? jf.detail : jf.detail || "—", jf.ok ? "Library refresh connected" : "Check URL / API key in Setup", jf.ok ? "ok" : "bad"],
+    ["📚", "Library", lib.smb_serving || lib.smb_mounted ? "Sharing on LAN" : "Local /library", lib.smb_serving || lib.smb_mounted ? "Visible to Jellyfin & PCs" : "Stored on this server", lib.smb_serving || lib.smb_mounted ? "ok" : "warn"],
+    ["⬇️", "Active", String(activeCount), activeCount ? "Transfers in progress" : "Queue is quiet", activeCount ? "ok" : ""],
+    ["🔒", "Access", (s.security && s.security.bind) || "192.168.1.17:8787", "LAN + tailnet only", "ok"],
+  ].map(([icon,k,v,sub,c]) => `<div class="stat"><div class="stat-top"><span class="stat-icon">${icon}</span><span>${esc(k)}</span><i class="stat-dot ${esc(c)}"></i></div><b class="${esc(c)}">${esc(v)}</b><small>${esc(sub)}</small></div>`).join("");
+  const ovStatus = $("#ovStatus"), ovSub = $("#ovStatusSub"), ovPulse = $("#ovPulse");
+  if (ovStatus) {
+    const healthy = s.bot && s.telegram_session && jf.ok;
+    ovStatus.textContent = healthy ? "All systems go" : (s.bot ? "Running, needs a look" : "Bot stopped");
+    ovSub.textContent = activeCount ? `${activeCount} transfer${activeCount === 1 ? "" : "s"} active right now`
+      : (healthy ? "Idle and ready for your next file" : "Check the cards below");
+    if (ovPulse) ovPulse.className = "ov-pulse" + (healthy ? " on" : (s.bot ? " warn" : " off"));
+  }
+  const ovLive = $("#ovLiveCount");
+  if (ovLive) ovLive.textContent = `${(s.aria||[]).filter(d => ["active","waiting","paused"].includes(d.status)).length} active`;
 
   const live = (s.aria || []).filter(d => d.status === "active" || d.status === "waiting" || d.status === "paused");
   $("#liveList").innerHTML = live.length ? live.map(d =>
-    rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s · ${d.peers||0} peers`, d.progress,
+    rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s · ${d.peers||0} peers · ${Math.round(Number(d.progress)||0)}%`, d.progress,
       `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
        <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
        <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`)
@@ -359,22 +370,48 @@ async function drawChart() {
   try {
     const h = await api("/api/history");
     const samples = h.samples || [];
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = cv.clientWidth || 800, cssH = 180;
+    if (cv.width !== cssW * dpr) { cv.width = cssW * dpr; cv.height = cssH * dpr; }
     const ctx = cv.getContext("2d");
-    const W = cv.width, H = cv.height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const W = cssW, H = cssH;
     ctx.clearRect(0, 0, W, H);
     if (!samples.length) return;
     const max = Math.max(...samples.map(x => x.speed), 1024);
-    ctx.beginPath();
-    samples.forEach((x, i) => {
-      const px = i / Math.max(1, samples.length - 1) * (W - 10) + 5;
-      const py = H - 10 - (x.speed / max) * (H - 30);
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    });
-    ctx.strokeStyle = "#4da3ff"; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = "#9fb3c8"; ctx.font = "12px sans-serif";
-    ctx.fillText(bytes(max) + "/s peak", 8, 14);
     const last = samples[samples.length - 1];
-    ctx.fillText(bytes(last.speed) + "/s now", 8, 30);
+    const nowEl = $("#ovSpeedNow"), peakEl = $("#ovSpeedPeak");
+    if (nowEl) nowEl.textContent = bytes(last.speed) + "/s";
+    if (peakEl) peakEl.textContent = bytes(max) + "/s";
+    // gridlines
+    ctx.strokeStyle = "rgba(147,160,184,.14)"; ctx.lineWidth = 1;
+    [0.25, 0.5, 0.75].forEach(f => {
+      const y = 14 + f * (H - 34);
+      ctx.beginPath(); ctx.moveTo(6, y); ctx.lineTo(W - 6, y); ctx.stroke();
+    });
+    const pt = (x, i) => [
+      i / Math.max(1, samples.length - 1) * (W - 12) + 6,
+      H - 12 - (x.speed / max) * (H - 34)];
+    // gradient area fill
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "rgba(45,212,191,.38)");
+    grad.addColorStop(0.6, "rgba(56,189,248,.14)");
+    grad.addColorStop(1, "rgba(56,189,248,0)");
+    ctx.beginPath();
+    samples.forEach((x, i) => { const [px, py] = pt(x, i); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+    ctx.lineTo(W - 6, H - 12); ctx.lineTo(6, H - 12); ctx.closePath();
+    ctx.fillStyle = grad; ctx.fill();
+    // glowing line
+    ctx.beginPath();
+    samples.forEach((x, i) => { const [px, py] = pt(x, i); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+    ctx.strokeStyle = "#5eead4"; ctx.lineWidth = 2.5; ctx.lineJoin = "round"; ctx.lineCap = "round";
+    ctx.shadowColor = "rgba(45,212,191,.55)"; ctx.shadowBlur = 10; ctx.stroke();
+    ctx.shadowBlur = 0;
+    // last point
+    const [lx, ly] = pt(last, samples.length - 1);
+    ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2);
+    ctx.fillStyle = "#5eead4"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 1.5; ctx.stroke();
   } catch (e) { /* silent */ }
 }
 async function loadLibrary(path) {
