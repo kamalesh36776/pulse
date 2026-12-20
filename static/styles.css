@@ -258,3 +258,76 @@ progress, .bar > i { transition: width .6s ease; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* --- 2.5.0 lite-Jellyseerr home: poster wall + upload cards --- */
+.home-hero { display: flex; justify-content: space-between; align-items: flex-end;
+  gap: 16px; flex-wrap: wrap; margin: 18px 0 4px; }
+.home-hero h2 { margin: 0 0 4px; font-size: 22px; letter-spacing: -.02em; }
+.home-search { flex: 1 1 260px; max-width: 420px; }
+.home-search input { margin-top: 0; border-radius: 999px; padding: 12px 18px; }
+.poster-wall { display: grid; gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.poster { border-radius: 14px; overflow: hidden; background: #0b1018;
+  border: 1px solid var(--line); transition: transform .18s ease, border-color .18s ease; }
+.poster:hover { transform: translateY(-4px);
+  border-color: color-mix(in srgb, var(--mint) 55%, var(--line)); }
+.poster .art { aspect-ratio: 2/3; background:
+  linear-gradient(150deg, rgba(45,212,191,.25), rgba(56,189,248,.15) 55%, rgba(167,139,250,.2));
+  display: grid; place-items: center; color: var(--dim); font-size: 30px; }
+.poster .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.poster .pmeta { padding: 10px 12px 12px; }
+.poster .pname { font-weight: 650; font-size: 13px; line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.poster .psub { color: var(--dim); font-size: 11px; margin-top: 3px;
+  display: flex; gap: 6px; flex-wrap: wrap; }
+.badge { font-size: 10px; padding: 1px 7px; border-radius: 999px;
+  background: rgba(45,212,191,.14); color: var(--mint); }
+.badge.dim { background: #1b2230; color: var(--dim); }
+.upload-card .bar > i { transition: width .6s ease; }
+.pct { font-variant-numeric: tabular-nums; color: var(--mint); font-weight: 700; }
+@media (max-width: 800px) {
+  .poster-wall { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+  .home-search { max-width: none; }
+}
+
+/* --- 2.5.0 cinematic hero + skeletons --- */
+.hero { position: relative; border-radius: 22px; overflow: hidden;
+  border: 1px solid var(--line); margin: 16px 0; min-height: 280px;
+  display: flex; align-items: flex-end; box-shadow: var(--shadow);
+  animation: pulse-fade .45s ease both;
+  background: linear-gradient(140deg, #123, #0b1018 60%); }
+.hero-bg { position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; object-position: center 25%;
+  animation: hero-zoom 14s ease-out both; }
+@keyframes hero-zoom { from { transform: scale(1.08); } to { transform: scale(1); } }
+.hero-shade { position: absolute; inset: 0; background:
+  linear-gradient(90deg, rgba(4,7,12,.92) 0%, rgba(4,7,12,.55) 55%, rgba(4,7,12,.12) 100%),
+  linear-gradient(0deg, rgba(4,7,12,.9), transparent 55%); }
+.hero-body { position: relative; display: flex; gap: 20px; align-items: flex-end;
+  padding: 26px; width: 100%; }
+.hero-poster { width: 128px; aspect-ratio: 2/3; object-fit: cover;
+  border-radius: 12px; border: 1px solid rgba(255,255,255,.18);
+  box-shadow: 0 18px 40px rgba(0,0,0,.55); flex: none; }
+.hero-text h2 { margin: 10px 0 4px; font-size: clamp(26px, 4.5vw, 42px);
+  letter-spacing: -.03em; line-height: 1.05; text-wrap: balance; }
+.hero-sub { color: #c9d6ea; margin: 0; font-size: 13px; letter-spacing: .02em; }
+.hero-overview { color: #aebbd2; max-width: 58ch; margin: 10px 0 0; font-size: 14px;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.poster { animation: pulse-fade .4s ease both; }
+.poster .art img { transition: transform .35s ease; }
+.poster:hover .art img { transform: scale(1.05); }
+.poster .art { overflow: hidden; }
+.skeleton .art, .sk-line { position: relative; overflow: hidden;
+  background: #141c2b; }
+.skeleton .art::after, .sk-line::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.07) 50%, transparent 70%);
+  animation: shimmer 1.3s infinite; }
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+.sk-line { height: 12px; border-radius: 6px; margin: 4px 0; }
+.sk-line.short { width: 55%; }
+@media (max-width: 800px) {
+  .hero { min-height: 230px; border-radius: 18px; }
+  .hero-body { padding: 18px; gap: 14px; }
+  .hero-poster { width: 86px; }
+  .hero-overview { -webkit-line-clamp: 2; font-size: 13px; }
+}
