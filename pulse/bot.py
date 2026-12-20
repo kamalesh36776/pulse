@@ -697,6 +697,10 @@ class BotService:
         if info is not None:
             info["cancelled"] = True
             info["paused"] = False
+            try:  # persisted flag is shared truth (panel + bot)
+                self.store.patch_meta(target, paused=False)
+            except Exception:
+                pass
             # Do NOT aria.remove() here: removing the GID first left
             # the watcher unable to learn its file paths, so partials
             # survived. The watcher captures paths, then removes;
