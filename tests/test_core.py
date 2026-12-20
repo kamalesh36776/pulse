@@ -1414,3 +1414,59 @@ class Test243FloodWait(unittest.TestCase):
         self.assertEqual(flood_wait_seconds(FloodWaitError(0)), 0.0)
         self.assertIsNone(flood_wait_seconds(RuntimeError("boom")))
         self.assertIsNone(flood_wait_seconds(FloodWaitError("soon")))
+
+
+class Test250LiteJellyseerr(unittest.TestCase):
+    def test_item_shaping_filters_boxsets_and_bad_ids(self):
+        from pulse.jellyfin import _clean_item, valid_item_id
+        good = {"Id": "a" * 32, "Name": "<script>x</script>",
+                "Type": "Movie", "ProductionYear": 2026,
+                "ImageTags": {"Primary": "t"}}
+        item = _clean_item(good)
+        self.assertEqual(item["name"], "<script>x</script>")  # data; UI escapes
+        self.assertTrue(item["has_poster"])
+        self.assertIsNone(_clean_item({**good, "Type": "BoxSet"}))
+        self.assertIsNone(_clean_item({**good, "Id": "../../etc/passwd"}))
+        self.assertFalse(valid_item_id("a" * 31))
+        self.assertFalse(valid_item_id("g" * 32))
+
+    def test_library_items_degrades_without_config(self):
+        from pulse.jellyfin import library_items, fetch_poster
+        for base, key in [(None, None), ("", "k"), ("http://x", "")]:
+            out = library_items(base, key)
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["items"], [])
+            self.assertIn("Setup", out["detail"])
+        self.assertIsNone(fetch_poster(None, None, "a" * 32))
+        self.assertIsNone(fetch_poster("http://x", "k", "../secret"))
+        self.assertIsNone(fetch_poster("http://x", "k", "a" * 32, "Evil"))
+
+    def test_library_items_unreachable_never_raises(self):
+        from pulse.jellyfin import library_items
+        out = library_items("http://127.0.0.1:9", "k")
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["configured"])
+
+    def test_paused_flag_shared_between_panel_and_bot(self):
+        # Panel writes meta.paused; JobContext.paused must honour it
+        # even when the live registry says otherwise (and vice versa).
+        import tempfile
+        from pulse.downloaders import JobContext
+        from pulse.jobs import JobStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "jobs.db")
+            job_id = store.enqueue({"type": "magnet", "url": "magnet:?x"}, tmp)
+            active = {job_id: {"paused": False}}
+            async def noop(*a, **k):
+                return None
+            ctx = JobContext(job_id=job_id, event=None, dest=tmp,
+                             meta={}, settings=None, store=store,
+                             aria=None, tg=None, active=active,
+                             reply=noop, edit=noop)
+            self.assertFalse(ctx.paused())
+            store.patch_meta(job_id, paused=True)   # panel pause
+            self.assertTrue(ctx.paused())
+            self.assertTrue(active[job_id]["paused"])  # registry synced
+            store.patch_meta(job_id, paused=False)  # panel resume
+            self.assertFalse(ctx.paused())
+            store.close()
