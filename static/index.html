@@ -4,7 +4,7 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
   <title>Pulse — Telegram Downloads</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6"/>
+  <link rel="stylesheet" href="/static/styles.css?v=7"/>
 </head>
 <body>
   <div id="gate" class="gate"></div>
@@ -65,18 +65,40 @@
       </section>
 
       <section id="view-overview" class="view hidden">
+        <div class="ov-hero">
+          <div class="ov-hero-text">
+            <span class="badge">System overview</span>
+            <h2>Everything, at a glance</h2>
+            <p>Bot, Telegram, Jellyfin and library health — plus live transfer speed, as it happens.</p>
+          </div>
+          <div class="ov-hero-status">
+            <span id="ovPulse" class="ov-pulse"></span>
+            <div><strong id="ovStatus">Checking…</strong>
+            <small id="ovStatusSub">Waiting for first status update</small></div>
+          </div>
+        </div>
         <div class="stats" id="stats"></div>
-        <div class="card">
-          <h2>Live speed</h2>
-          <canvas id="speedChart" width="800" height="160" style="width:100%;height:160px"></canvas>
+        <div class="card ov-card">
+          <div class="ov-head">
+            <div><span class="ov-eyebrow">Throughput</span><h2>Live speed</h2></div>
+            <div class="ov-legend">
+              <span><i class="ov-dot now"></i><b id="ovSpeedNow">—</b> now</span>
+              <span><i class="ov-dot peak"></i><b id="ovSpeedPeak">—</b> peak</span>
+            </div>
+          </div>
+          <canvas id="speedChart" width="800" height="180"></canvas>
         </div>
-        <div class="card">
-          <h2>Active transfers</h2>
-          <div id="liveList" class="list"></div>
-        </div>
-        <div class="card">
-          <h2>Recent log</h2>
-          <pre id="logBox" class="log"></pre>
+        <div class="ov-grid">
+          <div class="card ov-card">
+            <div class="ov-head"><div><span class="ov-eyebrow">Transfers</span>
+            <h2>Active transfers</h2></div><span class="badge dim" id="ovLiveCount">0 active</span></div>
+            <div id="liveList" class="list"></div>
+          </div>
+          <div class="card ov-card">
+            <div class="ov-head"><div><span class="ov-eyebrow">Diagnostics</span>
+            <h2>Recent log</h2></div><span class="ov-term-dots"><i></i><i></i><i></i></span></div>
+            <pre id="logBox" class="log ov-log"></pre>
+          </div>
         </div>
       </section>
 
@@ -195,6 +217,6 @@
       </section>
     </main>
   </div>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>
