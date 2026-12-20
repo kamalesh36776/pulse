@@ -205,6 +205,7 @@ function render(s) {
   ).join("") : `<div class="empty"><strong>Queue is empty</strong>New Telegram files and links will land here with progress.</div>`;
 
   $("#logBox").textContent = s.log || "(no log yet)";
+  if (typeof renderHomeJobs === "function") renderHomeJobs(s);
   const smbOn = lib.smb_serving || lib.smb_mounted || (s.smb && s.smb.enabled);
   const unc = (s.smb && s.smb.unc) || "\\\\192.168.1.17\\library";
   $("#smbStatus").innerHTML = smbOn
@@ -419,4 +420,135 @@ document.addEventListener("DOMContentLoaded", () => {
     if (nav && nav.dataset.view === "settings") loadSettings();
   });
   setInterval(drawChart, 2500);
+});
+
+// --- 2.5.0 lite-Jellyseerr home ---
+function etaText(done, total, speed) {
+  done = Number(done) || 0; total = Number(total) || 0; speed = Number(speed) || 0;
+  if (!total || done >= total) return "";
+  if (!speed) return "ETA —";
+  let s = Math.round((total - done) / speed);
+  if (s < 60) return `ETA ${s}s`;
+  if (s < 3600) return `ETA ${Math.floor(s / 60)}m ${s % 60}s`;
+  return `ETA ${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function renderHomeJobs(s) {
+  const el = $("#homeJobs"); if (!el) return;
+  const active = (s.jobs || []).filter(j =>
+    ["running", "pending", "cancel-requested"].includes(j.state));
+  const recent = (s.jobs || []).filter(j => j.state === "done").slice(0, 3);
+  const card = (j) => {
+    const pct = Math.max(0, Math.min(100, Number(j.progress) || 0));
+    const state = j.state === "done" ? "Available"
+      : j.paused ? "Paused" : j.state;
+    const meta = [j.type, state,
+      j.total_bytes ? `${bytes(j.done_bytes)} / ${bytes(j.total_bytes)}` : "",
+      j.speed && !j.paused ? `${bytes(j.speed)}/s` : "",
+      j.state === "running" && !j.paused
+        ? etaText(j.done_bytes, j.total_bytes, j.speed) : "",
+    ].filter(Boolean).join(" · ");
+    const actions = j.state === "done"
+      ? `<span class="badge">Available</span>`
+      : `${j.paused
+          ? `<button data-jobact="resume" data-jobid="${j.id}">Resume</button>`
+          : `<button data-jobact="pause" data-jobid="${j.id}">Pause</button>`}
+         <button data-job="${j.id}">Cancel</button>`;
+    return `<div class="row upload-card">
+      <div class="row-top"><div class="name">${esc(j.name)}</div>
+      <div class="row-actions"><span class="pct">${pct.toFixed(0)}%</span>${actions}</div></div>
+      <div class="meta">${esc(meta)}</div>
+      <div class="bar"><i style="width:${pct}%"></i></div></div>`;
+  };
+  el.innerHTML = (active.length || recent.length)
+    ? [...active, ...recent].map(card).join("")
+    : `<div class="empty"><strong>No uploads yet</strong>Send a magnet, link or file in Telegram, or queue one under Downloads.</div>`;
+}
+
+function renderHero(it) {
+  const el = $("#homeHero"); if (!el) return;
+  if (!it) { el.innerHTML = ""; return; }
+  const bg = it.has_backdrop
+    ? `/api/poster/${esc(it.id)}?type=Backdrop&w=800`
+    : (it.has_poster ? `/api/poster/${esc(it.id)}?w=800` : "");
+  el.innerHTML = `<section class="hero">
+    ${bg ? `<img class="hero-bg" alt="" src="${bg}" onerror="this.remove()">` : ""}
+    <div class="hero-shade"></div>
+    <div class="hero-body">
+      ${it.has_poster ? `<img class="hero-poster" alt="" src="/api/poster/${esc(it.id)}?w=400" onerror="this.remove()">` : ""}
+      <div class="hero-text">
+        <span class="badge">Recently added</span>
+        <h2>${esc(it.name)}</h2>
+        <p class="hero-sub">${[it.year, it.type,
+          it.rating ? "★ " + Number(it.rating).toFixed(1) : ""]
+          .filter(Boolean).map(esc).join(" · ")}</p>
+        ${it.overview ? `<p class="hero-overview">${esc(it.overview)}</p>` : ""}
+      </div>
+    </div>
+  </section>`;
+}
+
+let homeLoadedFor = null;
+async function loadHome(q = "") {
+  const wall = $("#posterWall"); if (!wall) return;
+  if ($("#app").classList.contains("hidden")) return;
+  if (!q) wall.innerHTML = Array.from({length: 12}, () =>
+    `<div class="poster skeleton"><div class="art"></div>
+     <div class="pmeta"><div class="sk-line"></div><div class="sk-line short"></div></div></div>`).join("");
+  try {
+    const d = await api("/api/home" + (q ? "?q=" + encodeURIComponent(q) : ""));
+    homeLoadedFor = q;
+    $("#homeWallTitle").textContent = q ? `Results for “${q}”` : "Recently added";
+    const hint = $("#homeHint");
+    if (!d.jellyfin_ok) {
+      hint.textContent = d.detail || "Jellyfin unavailable.";
+      renderHero(null);
+      wall.innerHTML = `<div class="empty"><strong>Poster wall unavailable</strong>${esc(d.detail || "")}</div>`;
+      return;
+    }
+    hint.textContent = d.items.length ? "" : "Nothing here yet — finished downloads appear after Jellyfin scans them.";
+    renderHero(q ? null : d.items.find(i => i.has_backdrop) || d.items[0]);
+    wall.innerHTML = d.items.map(it => `
+      <article class="poster">
+        <div class="art">${it.has_poster
+          ? `<img loading="lazy" alt="" src="/api/poster/${esc(it.id)}?w=400"
+               onerror="this.parentNode.textContent='🎬'">`
+          : "🎬"}</div>
+        <div class="pmeta">
+          <div class="pname" title="${esc(it.name)}">${esc(it.name)}</div>
+          <div class="psub">
+            ${it.year ? `<span>${esc(it.year)}</span>` : ""}
+            <span class="badge dim">${esc(it.type)}</span>
+            ${it.rating ? `<span>★ ${Number(it.rating).toFixed(1)}</span>` : ""}
+          </div>
+        </div>
+      </article>`).join("");
+  } catch (e) { if (e.message !== "auth") console.warn(e); }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  let debounce = null;
+  const q = $("#homeQ");
+  if (q) q.addEventListener("input", () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => loadHome(q.value.trim()), 350);
+  });
+  document.body.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("[data-jobact]");
+    if (b) {
+      try {
+        await api(`/api/job/${b.dataset.jobid}/${b.dataset.jobact}`,
+                  { method: "POST" });
+        refresh();
+      } catch (e) { toast(e.message, true); }
+    }
+    const nav = ev.target.closest("nav button");
+    if (nav && nav.dataset.view === "home") loadHome(($("#homeQ") || {}).value?.trim() || "");
+  });
+  // First paint once authed; refresh() keeps upload cards live.
+  const iv = setInterval(() => {
+    if (!$("#app").classList.contains("hidden") && homeLoadedFor === null) {
+      loadHome(""); clearInterval(iv);
+    }
+  }, 600);
 });
