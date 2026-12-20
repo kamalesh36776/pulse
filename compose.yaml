@@ -35,6 +35,13 @@ services:
         published: 8787
         protocol: tcp
         host_ip: ${PANEL_BIND_IP:-192.168.1.17}
+      # Optional second binding for the host's Tailscale IP, so the
+      # panel works away from home over the tailnet. Set
+      # PANEL_TAILSCALE_IP + PULSE_ALLOW_TAILSCALE=true in .env.
+      - target: 8787
+        published: 8787
+        protocol: tcp
+        host_ip: ${PANEL_TAILSCALE_IP:-127.0.0.1}
       # Torrent peer port (TCP+UDP for DHT/uTP): bound to the LAN IPv4
       # only, never IPv6. Outbound peers work without any forwarding;
       # for inbound peers, forward 51413 TCP+UDP on the router to
