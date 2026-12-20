@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
@@ -639,6 +639,88 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return {"ok": True}
 
+
+    # -- lite-Jellyseerr home (2.5.0): own files only ------------------
+    @app.get("/api/home")
+    def home(req: Request, q: str = ""):
+        """Poster wall / recently added / library search (own Jellyfin).
+
+        Auth required. Degrades to ok=False + setup hint when
+        Jellyfin is unconfigured or unreachable; never leaks the key.
+        """
+        if not authed_user(req):
+            return deny()
+        env = settings.env_values()
+        result = jellyfin_mod.library_items(
+            env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY"),
+            query=q.strip(), limit=48)
+        # ok=True means the panel answered; jellyfin_ok carries the
+        # Jellyfin state (frontend api() throws on ok=False, which
+        # would hide the graceful-degradation hint).
+        return {**result, "ok": True, "jellyfin_ok": result["ok"]}
+
+    @app.get("/api/poster/{item_id}")
+    def poster(req: Request, item_id: str, w: int = 400,
+               type: str = "Primary"):
+        """Proxy one Jellyfin poster; key stays server-side.
+
+        item_id must be a 32-hex Jellyfin id (validated in
+        jellyfin.fetch_poster) — no caller-supplied URL/path is
+        fetched, so there is no SSRF/traversal surface.
+        """
+        if not authed_user(req):
+            return deny()
+        env = settings.env_values()
+        got = jellyfin_mod.fetch_poster(
+            env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY"),
+            item_id, image_type=type, max_width=w)
+        if got is None:
+            return JSONResponse({"ok": False, "error": "no poster"},
+                                status_code=404)
+        body, ctype = got
+        return Response(content=body, media_type=ctype, headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.post("/api/job/{job_id}/{action}")
+    def job_pause_resume(req: Request, job_id: int, action: str):
+        """Pause/resume a job from the panel (home cards).
+
+        Writes the persisted paused flag the bot honours (see
+        JobContext.paused) and nudges aria2 directly when a GID is
+        known, so the transfer stops/starts immediately.
+        """
+        if not authed_user(req):
+            return deny()
+        if action not in ("pause", "resume"):
+            return JSONResponse({"ok": False, "error": "unknown action"},
+                                status_code=400)
+        store = jobs_store()
+        if store is None:
+            return JSONResponse({"ok": False, "error": "No jobs"},
+                                status_code=404)
+        try:
+            job = store.get(job_id)
+            if job is None or job["state"] not in (
+                    "pending", "running", "cancel-requested"):
+                return JSONResponse(
+                    {"ok": False,
+                     "error": "Job not found or already finished"},
+                    status_code=404)
+            store.patch_meta(job_id, paused=(action == "pause"))
+            gid = (job.get("meta") or {}).get("gid")
+        finally:
+            store.close()
+        if gid and re.fullmatch(r"[A-Za-z0-9]{1,64}", str(gid)):
+            try:
+                if action == "pause":
+                    aria().pause(str(gid))
+                else:
+                    aria().resume(str(gid))
+            except Exception as exc:  # flag still applies via bot
+                log.debug("panel %s aria2 nudge failed: %s", action, exc)
+        return {"ok": True, "paused": action == "pause"}
 
     @app.get("/api/history")
     def history(req: Request):
