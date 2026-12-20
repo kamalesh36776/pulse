@@ -227,5 +227,88 @@ class TestPanel240(unittest.TestCase):
         self.assertFalse(Path(str(partial) + ".aria2").exists())
 
 
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class Test250Home(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["BOT_BASE_DIR"] = str(root / "data")
+        os.environ["LIBRARY_ROOT"] = str(root / "library")
+        from pulse.config import Settings
+        from pulse.web import create_app
+        self.settings = Settings(data_dir=root / "data",
+                                 library_root=root / "library")
+        self.settings.ensure_dirs()
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        self.client = TestClient(create_app(self.settings),
+                                 raise_server_exceptions=False)
+
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+
+    def _login(self):
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+
+    def test_home_and_poster_require_auth(self):
+        self.assertEqual(self.client.get("/api/home").status_code, 401)
+        self.assertEqual(
+            self.client.get("/api/poster/" + "a" * 32).status_code, 401)
+        self.assertEqual(
+            self.client.post("/api/job/1/pause").status_code, 401)
+
+    def test_home_degrades_when_jellyfin_unconfigured(self):
+        self._login()
+        # Point at a dead port: configured but unreachable.
+        self.settings.update_env(
+            {"JELLYFIN_URL": "http://127.0.0.1:9", "JELLYFIN_KEY": "sekret"})
+        d = self.client.get("/api/home").json()
+        self.assertTrue(d["ok"])          # panel itself fine
+        self.assertFalse(d["jellyfin_ok"])
+        self.assertFalse(d["configured"] is False and d["items"])
+        self.assertEqual(d["items"], [])
+        self.assertNotIn("sekret", str(d))  # key never leaks
+
+    def test_poster_proxy_validates_id_and_caches(self):
+        from unittest import mock
+        self._login()
+        self.settings.update_env(
+            {"JELLYFIN_URL": "http://jf.local:8096", "JELLYFIN_KEY": "sekret"})
+        # Traversal / junk ids never reach Jellyfin.
+        with mock.patch("pulse.web.jellyfin_mod.fetch_poster",
+                        return_value=None) as fp:
+            r = self.client.get("/api/poster/..%2F..%2Fetc")
+            self.assertIn(r.status_code, (404, 422))
+        with mock.patch("pulse.web.jellyfin_mod.fetch_poster",
+                        return_value=(b"\xff\xd8jpeg", "image/jpeg")):
+            r = self.client.get("/api/poster/" + "a" * 32)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.headers["content-type"], "image/jpeg")
+            self.assertIn("max-age=86400", r.headers["cache-control"])
+            self.assertNotIn(b"sekret", r.content)
+
+    def test_job_pause_resume_roundtrip_and_cancel_still_works(self):
+        self._login()
+        added = self.client.post("/api/add", data={
+            "url": "https://example.com/home.mkv", "folder": "movies"})
+        job_id = added.json()["job_id"]
+        r = self.client.post(f"/api/job/{job_id}/pause")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["paused"])
+        jobs = self.client.get("/api/state").json()["jobs"]
+        self.assertTrue(next(j for j in jobs
+                             if j["id"] == job_id)["paused"])
+        r = self.client.post(f"/api/job/{job_id}/resume")
+        self.assertFalse(r.json()["paused"])
+        self.assertEqual(
+            self.client.post(f"/api/job/{job_id}/explode").status_code, 400)
+        self.assertEqual(
+            self.client.post("/api/job/9999/pause").status_code, 404)
+        # Literal cancel route still wins over {action}.
+        self.assertEqual(
+            self.client.post(f"/api/job/{job_id}/cancel").status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()
