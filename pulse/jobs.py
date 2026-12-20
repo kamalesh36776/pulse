@@ -259,6 +259,7 @@ class JobStore:
                 "done_bytes": meta.get("done_bytes", 0),
                 "total_bytes": meta.get("total_bytes", 0),
                 "speed": meta.get("speed", 0),
+                "paused": bool(meta.get("paused")),
             })
         return out
 
