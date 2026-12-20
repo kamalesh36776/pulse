@@ -6,6 +6,16 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-20
+
+### Changed
+- Overview redesign to match the lite-Jellyseerr home: status
+  hero banner with live health pulse, polished stat cards
+  (icons, status dots, subtext), gradient live-speed chart
+  with now/peak legend and HiDPI rendering, transfers/log in
+  a responsive two-column grid with terminal-styled log.
+  Same data and actions, nothing removed.
+
 ## [2.5.0] - 2026-12-20
 
 ### Added
