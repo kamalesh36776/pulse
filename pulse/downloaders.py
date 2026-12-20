@@ -164,8 +164,25 @@ class JobContext:
     env: dict[str, str] = field(default_factory=dict)
 
     def paused(self) -> bool:
+        # The persisted meta flag is the shared truth: Telegram
+        # buttons and the web panel both write it (patch_meta), so a
+        # pause/resume from either surface is honoured here and the
+        # live registry is kept in sync for card buttons. Falls back
+        # to registry/meta when the store is unavailable (tests).
+        store = self.store
+        if store is not None and hasattr(store, "get"):
+            try:
+                job = store.get(self.job_id)
+            except Exception:
+                job = None
+            if job is not None and "paused" in (job.get("meta") or {}):
+                want = bool(job["meta"]["paused"])
+                info = self.active.get(self.job_id)
+                if info is not None:
+                    info["paused"] = want
+                return want
         info = self.active.get(self.job_id)
-        if info is not None:  # live registry is authoritative
+        if info is not None:
             return bool(info.get("paused"))
         return bool(self.meta.get("paused"))
 
