@@ -2,7 +2,7 @@ telethon==1.46.0
 aria2p==0.12.1
 gdown==5.2.0
 python-dotenv==1.0.1
-uvloop==0.21.0
+uvloop==0.24.0
 tgcrypto==1.2.5
 cryptg==0.4.0
 fastapi==0.115.6
