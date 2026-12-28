@@ -34,6 +34,7 @@ from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
 from .downloaders import cleanup_cancelled_job
 from .jobs import JobStore
 from .netguard import ip_allowed
+from .qbittorrent import QBittorrent, client_from_env
 from .smb import SmbManager, sanitise_name
 from .updates import check_for_update
 
@@ -169,6 +170,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         env = settings.env_values()
         return Aria2(settings.aria2_host, settings.aria2_port,
                      env.get("ARIA2_SECRET", ""))
+
+    def qbit():
+        return client_from_env(settings.env_values())
 
     def jobs_store() -> JobStore | None:
         if not settings.jobs_db.exists():
@@ -323,6 +327,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "JELLYFIN_URL": env.get("JELLYFIN_URL", ""),
                 "JELLYFIN_KEY": env.get("JELLYFIN_KEY", ""),
                 "ARIA2_SECRET_SET": bool(env.get("ARIA2_SECRET")),
+                "TORRENT_ENGINE": env.get("TORRENT_ENGINE", "aria2"),
+                "QBIT_URL": env.get("QBIT_URL", ""),
+                "QBIT_USERNAME": env.get("QBIT_USERNAME", ""),
+                "QBIT_PASSWORD_SET": bool(env.get("QBIT_PASSWORD")),
             },
             "jellyfin": jellyfin_mod.status(
                 env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY")
@@ -512,6 +520,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True,
                 "detail": "Saved. Restart the container for aria2 to use it."}
 
+    @app.post("/api/qbittorrent")
+    def save_qbittorrent(req: Request, url: str = Form(""),
+                         username: str = Form(""),
+                         password: str = Form(""),
+                         engine: str = Form("aria2")):
+        """Save qBittorrent engine settings to .env and test login.
+
+        Password blank = keep current. Never echoed back.
+        """
+        if not authed_user(req):
+            return deny()
+        engine = "qbittorrent" if engine == "qbittorrent" else "aria2"
+        update = {"QBIT_URL": url.strip().rstrip("/"),
+                  "QBIT_USERNAME": username.strip(),
+                  "TORRENT_ENGINE": engine}
+        if password:
+            update["QBIT_PASSWORD"] = password
+        env = settings.update_env(update)
+        client = client_from_env(env)
+        if client is None:
+            return {"ok": engine == "aria2",
+                    "detail": "Saved. No qBittorrent URL set."}
+        try:
+            version = client.version()
+            client.ensure_category()
+            return {"ok": True,
+                    "detail": f"Saved. qBittorrent {version} reachable, "
+                              f"engine={engine}. Restart bot to apply."}
+        except Exception as exc:
+            return {"ok": False,
+                    "detail": f"Saved, but qBittorrent test failed: {exc}"}
+
     @app.post("/api/bot-token")
     def save_bot_token(req: Request, token: str = Form("")):
         """Save the BotFather token for inline-button cards (optional)."""
@@ -613,7 +653,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Doing it in the panel also stops aria2 when the bot is down;
         # the watcher cleanup afterwards is idempotent.
         if job:
-            cleanup_cancelled_job(aria(), job["dest"], meta)
+            cleanup_cancelled_job(aria(), job["dest"], meta, qbit=qbit())
         return {"ok": True}
 
     @app.post("/api/aria/{gid}/{action}")
@@ -714,8 +754,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=404)
             store.patch_meta(job_id, paused=(action == "pause"))
             gid = (job.get("meta") or {}).get("gid")
+            qbit_hash = (job.get("meta") or {}).get("qbit_hash")
         finally:
             store.close()
+        if qbit_hash and re.fullmatch(r"[0-9a-fA-F]{40}", str(qbit_hash)):
+            try:
+                client = qbit()
+                if client is not None:
+                    if action == "pause":
+                        client.pause(str(qbit_hash))
+                    else:
+                        client.resume(str(qbit_hash))
+            except Exception as exc:
+                log.debug("panel %s qBittorrent nudge failed: %s", action, exc)
         if gid and re.fullmatch(r"[A-Za-z0-9]{1,64}", str(gid)):
             try:
                 if action == "pause":

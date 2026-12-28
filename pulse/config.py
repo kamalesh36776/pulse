@@ -25,6 +25,8 @@ FOLDER_COMMANDS = {f"/{name}": name for name in LIBRARY_FOLDERS}
 ENV_KEYS = (
     "TG_API_ID", "TG_API_HASH", "TG_PHONE", "TG_CHANNEL_ID", "TG_BOT_TOKEN",
     "JELLYFIN_URL", "JELLYFIN_KEY", "ARIA2_SECRET",
+    "TORRENT_ENGINE", "QBIT_URL", "QBIT_USERNAME", "QBIT_PASSWORD",
+    "QBIT_LIBRARY_ROOT",
 )
 
 DEFAULT_JELLYFIN_URL = "http://192.168.1.38:8096"
@@ -124,6 +126,9 @@ class Settings:
             if not values.get(key) and os.getenv(key):
                 values[key] = os.environ[key]
         values.setdefault("JELLYFIN_URL", os.getenv("JELLYFIN_URL", DEFAULT_JELLYFIN_URL))
+        values.setdefault("QBIT_URL", os.getenv("QBIT_URL", "http://192.168.1.17:8080"))
+        values.setdefault("TORRENT_ENGINE", os.getenv("TORRENT_ENGINE", "aria2"))
+        values.setdefault("QBIT_LIBRARY_ROOT", os.getenv("QBIT_LIBRARY_ROOT", "/pulse-library"))
         return values
 
     def update_env(self, update: dict[str, str | None]) -> dict[str, str]:

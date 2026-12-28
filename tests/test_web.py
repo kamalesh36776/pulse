@@ -314,3 +314,41 @@ class Test250Home(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class Test260QBitSettings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        from pulse.config import Settings
+        from pulse.web import create_app
+        self.settings = Settings(data_dir=root / "data",
+                                 library_root=root / "library")
+        self.client = TestClient(create_app(self.settings),
+                                 raise_server_exceptions=False)
+
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+
+    def test_qbittorrent_settings_auth_and_no_password_leak(self):
+        resp = self.client.post("/api/qbittorrent", data={
+            "url": "http://127.0.0.1:9", "username": "u",
+            "password": "hunter2", "engine": "qbittorrent"})
+        self.assertEqual(resp.status_code, 401)
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+        resp = self.client.post("/api/qbittorrent", data={
+            "url": "http://127.0.0.1:9", "username": "u",
+            "password": "hunter2", "engine": "qbittorrent"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["ok"])  # unreachable, but saved
+        self.assertNotIn("hunter2", resp.text)
+        state = self.client.get("/api/state").json()
+        self.assertEqual(state["env"]["TORRENT_ENGINE"], "qbittorrent")
+        self.assertTrue(state["env"]["QBIT_PASSWORD_SET"])
+        self.assertNotIn("hunter2", str(state))
+        env = self.settings.env_values()
+        self.assertEqual(env["QBIT_PASSWORD"], "hunter2")

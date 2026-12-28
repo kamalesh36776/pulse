@@ -1,7 +1,7 @@
 # Pulse — Telegram → Jellyfin Library Downloader
 
 Send a file, magnet, torrent, HTTP link or Google Drive link in your
-Telegram chat; Pulse downloads it (aria2 / Telethon / gdown), renames it
+Telegram chat; Pulse downloads it (qBittorrent or aria2 for torrents, Telethon / gdown), renames it
 cleanly, drops it into the right Jellyfin library folder and triggers a
 library refresh. A LAN-only web panel handles setup, live progress,
 queue control and an optional SMB share of the library.
@@ -50,6 +50,7 @@ pulse/
   jobs.py         SQLite job store (original schema, WAL)
   downloaders.py  file / magnet / torrent / http / gdrive implementations
   aria2_client.py aria2 RPC wrapper + daemon management
+  qbittorrent.py  qBittorrent Web API client (category-isolated)
   jellyfin.py     library refresh + status (stdlib HTTP)
   bot.py          Telegram handler, queue, workers, recovery, shutdown
   web.py          FastAPI panel (all endpoints, bot subprocess control)

@@ -1615,3 +1615,211 @@ class Test253PosixPathMeta(unittest.TestCase):
             with self.assertRaises(TypeError):
                 store.patch_meta(job_id, files=[object()])
             store.close()
+
+
+class FakeQBitServer:
+    """In-memory qBittorrent Web API double (category-aware)."""
+
+    def __init__(self):
+        self.torrents = {}  # hash -> dict (incl. category)
+        self.calls = []
+
+    def transport(self, client):
+        orig = client._request
+
+        def fake(path, data=None, files=None):
+            self.calls.append((path, data))
+            if path == "/auth/login":
+                return b"Ok."
+            if path == "/app/version":
+                return b"v5.3.2"
+            if path == "/torrents/categories":
+                return json.dumps({"pulse": {"name": "pulse"}}).encode()
+            if path.startswith("/torrents/info"):
+                cat = path.split("category=")[-1]
+                return json.dumps([t for t in self.torrents.values()
+                                   if t["category"] == cat]).encode()
+            if path.startswith("/torrents/files"):
+                h = path.split("hash=")[-1]
+                return json.dumps(self.torrents[h].get("_files", [])).encode()
+            if path == "/torrents/add":
+                from pulse.qbittorrent import magnet_infohash, torrent_infohash
+                if files:
+                    h = torrent_infohash(files["torrents"][1])
+                else:
+                    h = magnet_infohash(data["urls"])
+                self.torrents[h] = {
+                    "hash": h, "name": "Movie.2026.1080p.mkv",
+                    "category": data["category"], "tags": data["tags"],
+                    "save_path": data["savepath"], "progress": 0.5,
+                    "size": 1000, "downloaded": 500, "dlspeed": 100,
+                    "eta": 5, "num_seeds": 7, "num_leechs": 3,
+                    "state": "downloading",
+                    "_files": [{"name": "Movie.2026.1080p.mkv"}],
+                }
+                return b"Ok."
+            if path in ("/torrents/pause", "/torrents/resume"):
+                t = self.torrents[data["hashes"]]
+                t["state"] = "pausedDL" if "pause" in path else "downloading"
+                return b""
+            if path == "/torrents/delete":
+                self.torrents.pop(data["hashes"], None)
+                return b""
+            if path == "/torrents/createCategory":
+                return b""
+            raise AssertionError(f"unexpected {path}")
+        client._request = fake
+        return client
+
+
+class Test260QBittorrent(unittest.TestCase):
+    HASH = "a" * 40
+    MAGNET = f"magnet:?xt=urn:btih:{HASH}&dn=Movie"
+
+    def _client(self, server):
+        from pulse.qbittorrent import QBittorrent
+        return server.transport(QBittorrent("http://qbit:8080", "u", "p"))
+
+    def test_magnet_infohash_forms(self):
+        from pulse.qbittorrent import magnet_infohash
+        self.assertEqual(magnet_infohash(self.MAGNET), self.HASH)
+        self.assertIsNone(magnet_infohash("magnet:?dn=x"))
+
+    def test_add_pause_resume_delete_pulse_category(self):
+        server = FakeQBitServer()
+        client = self._client(server)
+        h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 42)
+        self.assertEqual(h, self.HASH)
+        t = client.get(h)
+        self.assertEqual(t["category"], "pulse")
+        self.assertEqual(t["tags"], "pulse-job-42")
+        self.assertEqual(t["save_path"], "/pulse-library/movies")
+        client.pause(h)
+        self.assertEqual(server.torrents[h]["state"], "pausedDL")
+        client.resume(h)
+        self.assertEqual(server.torrents[h]["state"], "downloading")
+        client.delete(h, delete_files=True)
+        self.assertNotIn(h, server.torrents)
+
+    def test_isolation_non_pulse_never_touched(self):
+        from pulse.qbittorrent import QBittorrentError
+        server = FakeQBitServer()
+        user_hash = "b" * 40
+        server.torrents[user_hash] = {
+            "hash": user_hash, "name": "Users Gdrive Torrent",
+            "category": "", "state": "uploading", "_files": []}
+        client = self._client(server)
+        self.assertIsNone(client.get(user_hash))
+        self.assertEqual(client.list_pulse(), [])
+        for action in (client.pause, client.resume, client.delete):
+            with self.assertRaises(QBittorrentError):
+                action(user_hash)
+        self.assertIn(user_hash, server.torrents)
+        self.assertEqual(server.torrents[user_hash]["state"], "uploading")
+
+    def test_engine_toggle_fallback(self):
+        from pulse.qbittorrent import engine_from_env
+        self.assertEqual(engine_from_env({}), "aria2")
+        self.assertEqual(engine_from_env(
+            {"TORRENT_ENGINE": "qbittorrent"}), "aria2")  # no URL
+        self.assertEqual(engine_from_env(
+            {"TORRENT_ENGINE": "qbittorrent",
+             "QBIT_URL": "http://x:8080"}), "qbittorrent")
+        self.assertEqual(engine_from_env(
+            {"TORRENT_ENGINE": "aria2",
+             "QBIT_URL": "http://x:8080"}), "aria2")
+
+    def test_cleanup_cancelled_qbit_job(self):
+        from pulse.downloaders import cleanup_cancelled_job
+        server = FakeQBitServer()
+        client = self._client(server)
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / "Movie.2026.1080p.mkv"
+            partial.write_bytes(b"x" * 10)
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 7)
+            removed = cleanup_cancelled_job(
+                None, tmp, {"qbit_hash": h, "type": "magnet"}, qbit=client)
+            self.assertNotIn(h, server.torrents)
+            self.assertFalse(partial.exists())
+            self.assertGreaterEqual(removed, 1)
+
+    def test_watch_complete_renames_and_deletes(self):
+        import asyncio
+        from pulse.downloaders import JobContext, _watch_qbittorrent
+        server = FakeQBitServer()
+        client = self._client(server)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            (dest / "Movie.2026.1080p.mkv").write_bytes(b"x" * 1000)
+            store = JobStore(Path(tmp) / "jobs.db")
+            job_id = store.enqueue(
+                {"type": "magnet", "url": self.MAGNET}, str(dest))
+            store.start_pending(job_id, {"type": "magnet"})
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", job_id)
+            server.torrents[h].update(progress=1.0, state="uploading",
+                                      downloaded=1000)
+            edits = []
+
+            async def reply(event, text):
+                return object()
+
+            async def edit(msg, text, force=False):
+                edits.append(text)
+
+            settings = Settings(data_dir=Path(tmp),
+                                library_root=Path(tmp))
+            ctx = JobContext(
+                job_id=job_id, event=None, dest=str(dest),
+                meta={"type": "magnet", "url": self.MAGNET},
+                settings=settings, store=store, aria=None, tg=None,
+                active={job_id: {}}, reply=reply, edit=edit,
+                env={"TORRENT_ENGINE": "qbittorrent",
+                     "QBIT_URL": "http://qbit:8080"}, qbit=client)
+            asyncio.run(_watch_qbittorrent(ctx, object(), h))
+            self.assertNotIn(h, server.torrents)  # deleted, no seeding
+            self.assertEqual(store.get_state(job_id), "done")
+            renamed = list(dest.rglob("*.mkv"))
+            self.assertEqual(len(renamed), 1)
+            self.assertIn("Movie (2026)", str(renamed[0]))
+            store.close()
+
+    def test_restart_reattach_no_duplicate_add(self):
+        import asyncio
+        from pulse.downloaders import JobContext, _qbit_magnet
+        server = FakeQBitServer()
+        client = self._client(server)
+        h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 9)
+        server.torrents[h].update(progress=1.0, state="pausedUP",
+                                  downloaded=1000)
+        adds_before = sum(1 for p, _ in server.calls if p == "/torrents/add")
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            (dest / "Movie.2026.1080p.mkv").write_bytes(b"x" * 1000)
+            store = JobStore(Path(tmp) / "jobs.db")
+            job_id = store.enqueue(
+                {"type": "magnet", "url": self.MAGNET, "qbit_hash": h},
+                str(dest))
+            store.start_pending(job_id, {"type": "magnet", "qbit_hash": h})
+
+            async def reply(event, text):
+                return object()
+
+            async def edit(msg, text, force=False):
+                pass
+
+            ctx = JobContext(
+                job_id=job_id, event=None, dest=str(dest),
+                meta={"type": "magnet", "url": self.MAGNET, "qbit_hash": h},
+                settings=Settings(data_dir=Path(tmp), library_root=Path(tmp)),
+                store=store, aria=None, tg=None, active={job_id: {}},
+                reply=reply, edit=edit,
+                env={"TORRENT_ENGINE": "qbittorrent",
+                     "QBIT_URL": "http://qbit:8080"}, qbit=client)
+            asyncio.run(_qbit_magnet(ctx, object()))
+            adds_after = sum(1 for p, _ in server.calls
+                             if p == "/torrents/add")
+            self.assertEqual(adds_before, adds_after)  # re-attached
+            self.assertEqual(store.get_state(job_id), "done")
+            store.close()

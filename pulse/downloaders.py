@@ -22,6 +22,7 @@ from typing import Any
 
 from . import jellyfin as jellyfin_mod
 from .format import bar, card, eta_str, human_size, md_escape
+from .qbittorrent import client_from_env, engine_from_env, magnet_infohash
 from .rename import rename_media_files, safe_join, smart_rename, truncate_filename
 
 log = logging.getLogger(__name__)
@@ -162,6 +163,16 @@ class JobContext:
     delete_later: Callable[[Any, float], None] = field(
         default=lambda msg, delay=10.0: None)
     env: dict[str, str] = field(default_factory=dict)
+    qbit: Any = None                # qbittorrent.QBittorrent (lazy)
+
+    def qbittorrent(self) -> Any:
+        if self.qbit is None:
+            self.qbit = client_from_env(self.env)
+        return self.qbit
+
+    def use_qbittorrent(self) -> bool:
+        return engine_from_env(self.env) == "qbittorrent" \
+            and self.qbittorrent() is not None
 
     def paused(self) -> bool:
         # The persisted meta flag is the shared truth: Telegram
@@ -240,7 +251,8 @@ def _delete_partial_files(paths, dest: str) -> int:
     return removed
 
 
-def cleanup_cancelled_job(aria: Any, dest: str, meta: dict) -> int:
+def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
+                          qbit: Any = None) -> int:
     """Delete a user-cancelled job's partials, whatever stage it died at.
 
     Covers the windows the downloaders' own cleanup cannot reach:
@@ -251,6 +263,20 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict) -> int:
     which is how partials used to survive cancellation. Idempotent.
     """
     removed = 0
+    infohash = (meta or {}).get("qbit_hash")
+    if infohash and qbit is not None:
+        # Category-guarded inside the client: a non-Pulse torrent
+        # with this hash is refused, never deleted.
+        try:
+            paths = [str(Path(dest) / f["name"])
+                     for f in qbit.files(infohash)]
+        except Exception:
+            paths = list(meta.get("files") or [])
+        try:
+            qbit.delete(infohash, delete_files=True)
+        except Exception as exc:
+            log.debug("qBittorrent delete during cancel cleanup: %s", exc)
+        removed += _delete_partial_files(paths, dest)
     gid = (meta or {}).get("gid")
     if gid and aria is not None:
         paths = []
@@ -488,7 +514,164 @@ async def _resume_or_add(ctx: JobContext, msg: Any, icon: str, title: str,
     await _watch_aria2(ctx, msg, download, icon, title)
 
 
+def _qbit_save_path(ctx: JobContext) -> str:
+    """Save path as qBittorrent sees it (library mounted there)."""
+    root = (ctx.env.get("QBIT_LIBRARY_ROOT") or "/pulse-library").rstrip("/")
+    dest = Path(ctx.dest)
+    try:
+        rel = dest.resolve().relative_to(ctx.settings.library_root.resolve())
+        return f"{root}/{rel.as_posix()}"
+    except Exception:
+        return f"{root}/{dest.name}"
+
+
+async def _watch_qbittorrent(ctx: JobContext, msg: Any,
+                             infohash: str) -> None:
+    """Follow a qBittorrent torrent to completion (category pulse)."""
+    qbit = ctx.qbittorrent()
+    dest_name = Path(ctx.dest).name
+    last_ui = 0.0
+    fail_count = 0
+    pause_applied: bool | None = None
+
+    def enforce_pause() -> None:
+        nonlocal pause_applied
+        want = ctx.paused()
+        try:
+            if want and pause_applied is not True:
+                qbit.pause(infohash)
+                pause_applied = True
+            elif not want and pause_applied is True:
+                qbit.resume(infohash)
+                pause_applied = False
+        except Exception as exc:
+            log.debug("qBittorrent pause job #%s: %s", ctx.job_id, exc)
+
+    try:
+        enforce_pause()
+        while True:
+            waited = 0.0
+            while waited < 2.0:
+                await asyncio.sleep(0.5)
+                waited += 0.5
+                if ctx.cancelled():
+                    raise asyncio.CancelledError()
+            try:
+                current = await asyncio.to_thread(qbit.get, infohash)
+                fail_count = 0
+            except Exception as exc:
+                fail_count += 1
+                log.warning("qBittorrent poll failed job #%s (%s/3): %s",
+                            ctx.job_id, fail_count, exc)
+                if fail_count >= 3:
+                    raise RuntimeError(
+                        "Lost connection to qBittorrent — will retry.") from exc
+                continue
+            if current is None:
+                raise RuntimeError(
+                    "Torrent vanished from qBittorrent (removed externally?).")
+            enforce_pause()
+            state = str(current.get("state", ""))
+            progress = float(current.get("progress") or 0)
+            total = int(current.get("size") or current.get("total_size") or 0)
+            done = int(current.get("downloaded") or 0)
+            speed = int(current.get("dlspeed") or 0)
+            peers = int(current.get("num_seeds") or 0) + \
+                int(current.get("num_leechs") or 0)
+            name = str(current.get("name") or "")
+            if state in ("error", "missingFiles"):
+                raise RuntimeError(f"qBittorrent reported state {state}.")
+            complete = progress >= 1.0 or state in (
+                "uploading", "stalledUP", "pausedUP", "forcedUP", "queuedUP")
+            if complete and total:
+                files = await asyncio.to_thread(qbit.files, infohash)
+                paths = [str(Path(ctx.dest) / f["name"]) for f in files]
+                # Remove from qBittorrent first (no seeding); files stay.
+                await asyncio.to_thread(
+                    qbit.delete, infohash, delete_files=False)
+                renamed = rename_media_files(paths, ctx.dest)
+                display = renamed[0] if len(renamed) == 1 else (
+                    f"{Path(name).name} ({len(renamed)} files renamed)"
+                    if renamed else name)
+                ctx.store.patch_meta(
+                    ctx.job_id, name=display, progress=100,
+                    done_bytes=total, total_bytes=total, speed=0)
+                ctx.store.set_state(ctx.job_id, "done")
+                await ctx.edit(msg, card("✅", "Complete", ctx.job_id, [
+                    f"📄 `{md_escape(display)}`",
+                    f"📦 `{human_size(total)}`",
+                    f"📂 `{dest_name}`",
+                ]), force=True)
+                ctx.delete_later(msg, 30)
+                ctx.refresh_jellyfin()
+                return
+            if total and time.time() - last_ui >= ctx.settings.ui_secs:
+                last_ui = time.time()
+                pct = progress * 100
+                eta = int(current.get("eta") or 0)
+                rows = [
+                    f"📄 `{md_escape(smart_rename(name))}`",
+                    f"📊 `{bar(pct)}`",
+                    f"📈 **{pct:.1f}%** · `{human_size(done)}`"
+                    f" / `{human_size(total)}`",
+                    f"⚡ `{human_size(speed)}/s`  ⏱ "
+                    f"`{eta_str(eta) if 0 < eta < 8640000 else '—'}`",
+                    f"🟢 **{peers}** peers",
+                    f"📂 `{dest_name}`",
+                ]
+                await ctx.edit(msg, card("🧲", "Torrent", ctx.job_id, rows))
+                ctx.store.patch_meta(
+                    ctx.job_id, name=name, progress=round(pct, 1),
+                    done_bytes=done, total_bytes=total, speed=speed,
+                    peers=peers)
+    except asyncio.CancelledError:
+        if ctx.user_cancelled():
+            meta = {**ctx.meta, "qbit_hash": infohash}
+            removed = cleanup_cancelled_job(None, ctx.dest, meta, qbit=qbit)
+        else:
+            removed = 0
+        log.info("Job #%s cancelled; removed %d partial file(s)",
+                 ctx.job_id, removed)
+        await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
+            f"📂 `{dest_name}`",
+            "🧹 Partial files cleared." if ctx.user_cancelled()
+            else "⏸ Paused for restart — will resume.",
+        ]), force=True)
+        if ctx.user_cancelled():
+            ctx.delete_later(msg, 10)
+        raise
+
+
+async def _qbit_magnet(ctx: JobContext, msg: Any) -> None:
+    qbit = ctx.qbittorrent()
+    infohash = ctx.meta.get("qbit_hash") or magnet_infohash(ctx.meta["url"])
+    existing = None
+    if infohash:
+        existing = await asyncio.to_thread(qbit.get, infohash)
+    if existing is None:  # fresh add or restart with torrent gone
+        infohash = await asyncio.to_thread(
+            qbit.add_magnet, ctx.meta["url"],
+            _qbit_save_path(ctx), ctx.job_id)
+    if not infohash:
+        raise RuntimeError("Could not determine magnet infohash.")
+    ctx.meta["qbit_hash"] = infohash
+    ctx.meta["engine"] = "qbittorrent"
+    ctx.store.patch_meta(ctx.job_id, qbit_hash=infohash,
+                         engine="qbittorrent")
+    if ctx.job_id in ctx.active:
+        ctx.active[ctx.job_id]["qbit_hash"] = infohash
+    await _watch_qbittorrent(ctx, msg, infohash)
+
+
 async def magnet_dl(ctx: JobContext) -> None:
+    if ctx.use_qbittorrent():
+        msg = await ctx.reply(ctx.event, card(
+            "🧲", "Queuing Magnet", ctx.job_id, [
+                f"📂 `{Path(ctx.dest).name}`",
+                "⏳ Adding to qBittorrent...",
+            ]))
+        await _qbit_magnet(ctx, msg)
+        return
     msg = await ctx.reply(ctx.event, card("🧲", "Queuing Magnet", ctx.job_id, [
         f"📂 `{Path(ctx.dest).name}`", "⏳ Connecting to aria2c...",
     ]))
@@ -515,10 +698,19 @@ async def torrent_dl(ctx: JobContext) -> None:
     if event is None or not getattr(event, "document", None):
         raise RuntimeError("Torrent attachment is unavailable.")
     ctx.event = event
+    engine = "qBittorrent" if ctx.use_qbittorrent() else "aria2"
     msg = await ctx.reply(event, card("🧲", "Starting torrent", ctx.job_id, [
-        f"📂 `{Path(ctx.dest).name}`", "⏳ Adding torrent to aria2...",
+        f"📂 `{Path(ctx.dest).name}`", f"⏳ Adding torrent to {engine}...",
     ]))
-    if ctx.meta.get("gid"):
+    if ctx.use_qbittorrent() and ctx.meta.get("qbit_hash"):
+        existing = await asyncio.to_thread(
+            ctx.qbittorrent().get, ctx.meta["qbit_hash"])
+        if existing is not None:  # restart re-attach, no duplicate add
+            if ctx.job_id in ctx.active:
+                ctx.active[ctx.job_id]["qbit_hash"] = ctx.meta["qbit_hash"]
+            await _watch_qbittorrent(ctx, msg, ctx.meta["qbit_hash"])
+            return
+    if ctx.meta.get("gid") and not ctx.use_qbittorrent():
         await _resume_or_add(ctx, msg, "🧲", "Torrent", lambda: None)
         return
     fd, torrent_path = tempfile.mkstemp(
@@ -529,12 +721,29 @@ async def torrent_dl(ctx: JobContext) -> None:
         result = await event.download_media(file=torrent_path)
         if not result or not os.path.exists(torrent_path) or os.path.getsize(torrent_path) == 0:
             raise RuntimeError("Telegram returned an empty torrent attachment.")
-        download = ctx.aria.add_torrent(torrent_path, ctx.dest)
+        if ctx.use_qbittorrent():
+            infohash = await asyncio.to_thread(
+                ctx.qbittorrent().add_torrent_file, torrent_path,
+                _qbit_save_path(ctx), ctx.job_id)
+            if not infohash:
+                raise RuntimeError("Could not determine torrent infohash.")
+            ctx.meta["qbit_hash"] = infohash
+            ctx.meta["engine"] = "qbittorrent"
+            ctx.store.patch_meta(ctx.job_id, qbit_hash=infohash,
+                                 engine="qbittorrent")
+            if ctx.job_id in ctx.active:
+                ctx.active[ctx.job_id]["qbit_hash"] = infohash
+            download = None
+        else:
+            download = ctx.aria.add_torrent(torrent_path, ctx.dest)
     finally:
         try:
             os.remove(torrent_path)
         except FileNotFoundError:
             pass
+    if download is None:  # qBittorrent path
+        await _watch_qbittorrent(ctx, msg, ctx.meta["qbit_hash"])
+        return
     ctx.meta["gid"] = download.gid
     ctx.store.patch_meta(ctx.job_id, gid=download.gid)
     if ctx.job_id in ctx.active:

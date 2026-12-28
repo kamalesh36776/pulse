@@ -6,6 +6,29 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-28
+
+### Added
+- qBittorrent torrent engine: magnet and .torrent jobs can run in
+  an existing headless qBittorrent (libtorrent peer discovery)
+  instead of aria2. HTTP/Drive/Telegram unchanged.
+- Panel Setup card: engine toggle (aria2/qBittorrent), qBittorrent
+  URL/username/password (stored in data .env, never echoed),
+  save-and-test login.
+- Isolation: Pulse torrents live in category `pulse` with a
+  `pulse-job-<id>` tag and library save path; the client refuses
+  to pause/resume/delete any torrent outside that category, so
+  the user's own qBittorrent torrents are never touched.
+- Pause/resume/cancel from Telegram and panel map to the
+  qBittorrent API; progress cards show real peers/speed/ETA;
+  restart re-attaches by stored infohash (no duplicate add);
+  completion renames/MKV-cleans/Jellyfin-refreshes and deletes
+  the torrent (no seeding).
+
+106 tests pass (8 new: fake qBittorrent API add/pause/resume/
+cancel/complete, isolation, restart re-attach, engine fallback,
+panel settings auth + password non-leak).
+
 ## [2.5.3] - 2026-12-28
 
 ### Fixed

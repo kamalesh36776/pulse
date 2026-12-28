@@ -159,6 +159,9 @@ function fillForms(s) {
   $("#tgChan").value = (e.TG_CHANNEL_ID || "").replace(/,/g, "\n");
   drawChips();
   $("#jfUrl").value = e.JELLYFIN_URL || "";
+  const qe = $("#torrentEngine"); if (qe) qe.value = e.TORRENT_ENGINE || "aria2";
+  const qu = $("#qbitUrl"); if (qu && document.activeElement !== qu) qu.value = e.QBIT_URL || "";
+  const qn = $("#qbitUser"); if (qn && document.activeElement !== qn) qn.value = e.QBIT_USERNAME || "";
   $("#jfKey").value = e.JELLYFIN_KEY || "";
   const smb = s.smb || {};
   $("#smbShare").value = smb.share || "library";
@@ -310,6 +313,16 @@ function bind() {
       toast(d.detail || "Queued");
       $("#addUrl").value = "";
       refresh();
+    } catch(e){ toast(e.message,true); }
+  };
+  const qbitBtn = $("#saveQbitBtn");
+  if (qbitBtn) qbitBtn.onclick = async () => {
+    try {
+      const d = await api("/api/qbittorrent", { method: "POST", body: form({
+        url: $("#qbitUrl").value, username: $("#qbitUser").value,
+        password: $("#qbitPass").value, engine: $("#torrentEngine").value })});
+      toast(d.detail || "Saved", !d.ok);
+      $("#qbitPass").value = "";
     } catch(e){ toast(e.message,true); }
   };
   const ariaBtn = $("#saveAriaBtn");

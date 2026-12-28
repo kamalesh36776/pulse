@@ -20,6 +20,7 @@ from .config import Settings, parse_channel_ids
 from .downloaders import DOWNLOADERS, JobContext, check_disk, cleanup_cancelled_job
 from .format import bar, card, eta_str, human_size, md_escape
 from .jobs import JobStore
+from .qbittorrent import client_from_env
 
 log = logging.getLogger("pulse.bot")
 
@@ -432,10 +433,11 @@ class BotService:
             return
         job = self.store.get(job_id)
         merged = {**ctx.meta, **((job or {}).get("meta") or {})}
-        for key in ("gid", "files"):  # ctx may hold the newest GID
+        for key in ("gid", "files", "qbit_hash"):  # ctx may hold newest ids
             if ctx.meta.get(key):
                 merged[key] = ctx.meta[key]
-        cleanup_cancelled_job(getattr(self, "aria", None), dest, merged)
+        cleanup_cancelled_job(getattr(self, "aria", None), dest, merged,
+                              qbit=client_from_env(self.env))
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
         downloader = DOWNLOADERS.get(meta.get("type", ""))
@@ -668,6 +670,18 @@ class BotService:
             self.store.patch_meta(job_id, paused=info["paused"])
         except Exception as exc:
             log.warning("Could not persist pause state: %s", exc)
+        qbit_hash = info.get("qbit_hash")
+        if qbit_hash:
+            try:
+                client = client_from_env(self.env)
+                if client is not None:
+                    if action == "pause":
+                        client.pause(qbit_hash)
+                    else:
+                        client.resume(qbit_hash)
+            except Exception as exc:
+                log.warning("%s job #%s via qBittorrent failed: %s",
+                            action, job_id, exc)
         gid = info.get("gid")
         if gid:
             try:
@@ -727,7 +741,10 @@ class BotService:
                 meta = dict(job["meta"])
                 if info.get("gid"):
                     meta["gid"] = info["gid"]
-                cleanup_cancelled_job(getattr(self, "aria", None), job["dest"], meta)
+                if info.get("qbit_hash"):
+                    meta["qbit_hash"] = info["qbit_hash"]
+                cleanup_cancelled_job(getattr(self, "aria", None), job["dest"], meta,
+                                  qbit=client_from_env(self.env))
             self.store.set_state(target, "cancelled")
             if not quiet:
                 self._delete_later(await self.reply(
