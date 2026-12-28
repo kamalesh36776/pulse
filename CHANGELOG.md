@@ -6,6 +6,26 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-28
+
+### Fixed
+- Pausing or resuming a queued upload from the Home card now
+  sticks: the bot worker no longer overwrites the panel's
+  persisted pause state with its stale snapshot when it picks
+  the job up, and a bot progress update can no longer revert
+  a panel pause in a cross-process race.
+- Poster proxy hardening: scriptable SVG responses from
+  Jellyfin are rejected instead of being served same-origin,
+  and the Jellyfin API key is no longer forwarded if Jellyfin
+  redirects the poster request to another host.
+- Overview speed chart no longer resets on every poll at
+  fractional display scaling (125%/150%).
+- Library search: a slow earlier search can no longer
+  overwrite newer results.
+
+96 tests pass (5 new regression tests covering the fixes
+above).
+
 ## [2.5.1] - 2026-12-20
 
 ### Changed

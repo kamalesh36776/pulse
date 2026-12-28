@@ -681,6 +681,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(content=body, media_type=ctype, headers={
             "Cache-Control": "private, max-age=86400",
             "X-Content-Type-Options": "nosniff",
+            # Belt-and-braces with the raster whitelist in
+            # jellyfin.fetch_poster: a poster opened directly must
+            # never execute anything in the panel origin.
+            "Content-Security-Policy": "default-src 'none'; sandbox",
         })
 
     @app.post("/api/job/{job_id}/{action}")

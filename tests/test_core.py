@@ -1470,3 +1470,124 @@ class Test250LiteJellyseerr(unittest.TestCase):
             store.patch_meta(job_id, paused=False)  # panel resume
             self.assertFalse(ctx.paused())
             store.close()
+
+
+class Test251AuditFixes(unittest.TestCase):
+    """Regressions from the 2.5.0/2.5.1 adversarial audit."""
+
+    def test_panel_pause_of_pending_job_survives_start(self):
+        # Panel pauses a pending job; the bot worker then starts it
+        # with its stale in-memory meta. The persisted flag must win
+        # in both directions (pause and resume).
+        from pulse.jobs import JobStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "jobs.db")
+            queued = {"type": "magnet", "url": "magnet:?x"}
+            job_id = store.enqueue(dict(queued), tmp)
+            store.patch_meta(job_id, paused=True)       # panel pause
+            self.assertTrue(store.start_pending(job_id, queued))
+            self.assertTrue(store.get(job_id)["meta"]["paused"])
+
+            queued2 = {"type": "http", "url": "https://x/y.mkv",
+                       "paused": True}
+            job2 = store.enqueue(dict(queued2), tmp)
+            store.patch_meta(job2, paused=False)        # panel resume
+            self.assertTrue(store.start_pending(job2, queued2))
+            self.assertFalse(store.get(job2)["meta"]["paused"])
+            store.close()
+
+    def test_patch_meta_atomic_across_store_instances(self):
+        # Bot (progress) and panel (paused) are separate processes
+        # with separate JobStore instances/locks. An interleaved
+        # patch must not revert the other's fields.
+        import pulse.jobs as jobs_mod
+        from pulse.jobs import JobStore
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "jobs.db"
+            bot, panel = JobStore(db), JobStore(db)
+            job_id = bot.enqueue(
+                {"type": "magnet", "url": "magnet:?x", "gid": "abc"}, tmp)
+            bot.set_state(job_id, "running")
+            real_loads = json.loads
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_loads(s, *a, **k):
+                if threading.current_thread().name == "bot-progress":
+                    entered.set()       # bot read done, write pending
+                    release.wait(10)
+                return real_loads(s, *a, **k)
+
+            jobs_mod.json.loads = slow_loads
+            try:
+                t_bot = threading.Thread(
+                    target=lambda: bot.patch_meta(job_id, progress=50.0),
+                    name="bot-progress")
+                t_bot.start()
+                self.assertTrue(entered.wait(5))
+                t_panel = threading.Thread(
+                    target=lambda: panel.patch_meta(job_id, paused=True),
+                    name="panel-pause")
+                t_panel.start()
+                t_panel.join(0.5)      # blocks on the write lock now
+                release.set()
+                t_bot.join(10)
+                t_panel.join(10)
+            finally:
+                jobs_mod.json.loads = real_loads
+            meta = panel.get(job_id)["meta"]
+            self.assertTrue(meta["paused"])         # pause not reverted
+            self.assertEqual(meta["progress"], 50.0)
+            self.assertEqual(meta["gid"], "abc")
+            bot.close()
+            panel.close()
+
+    def test_poster_rejects_svg_accepts_raster(self):
+        from unittest import mock
+        import pulse.jellyfin as jf
+
+        def fake_open(ctype, body=b"\xff\xd8jpeg"):
+            class Resp:
+                headers = mock.Mock(
+                    get_content_type=lambda: ctype)
+                def read(self, n=-1):
+                    return body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+            return lambda req, timeout=0: Resp()
+
+        with mock.patch.object(jf, "_open",
+                               fake_open("image/svg+xml", b"<svg/>")):
+            self.assertIsNone(
+                jf.fetch_poster("http://jf:8096", "k", "a" * 32))
+        with mock.patch.object(jf, "_open", fake_open("text/html")):
+            self.assertIsNone(
+                jf.fetch_poster("http://jf:8096", "k", "a" * 32))
+        with mock.patch.object(jf, "_open", fake_open("image/webp")):
+            got = jf.fetch_poster("http://jf:8096", "k", "a" * 32)
+            self.assertEqual(got[1], "image/webp")
+
+    def test_redirect_strips_api_key_cross_host_only(self):
+        import urllib.request
+        from pulse.jellyfin import _NoAuthRedirect
+        handler = _NoAuthRedirect()
+        req = urllib.request.Request(
+            "http://jf.local:8096/Items/x/Images/Primary",
+            headers={"Authorization": 'MediaBrowser Token="k"'})
+        cross = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "http://evil.example/x.jpg")
+        self.assertNotIn("Authorization", cross.headers)
+        same = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://jf.local:8096/Items/x/Images/Primary")
+        self.assertIn("Authorization", same.headers)
+
+    def test_clean_item_tolerates_malformed_image_tags(self):
+        from pulse.jellyfin import _clean_item
+        base = {"Id": "a" * 32, "Name": "X", "Type": "Movie"}
+        for tags in ("oops", ["Primary"], 42, None):
+            item = _clean_item({**base, "ImageTags": tags})
+            self.assertIsNotNone(item)
+            self.assertFalse(item["has_poster"])

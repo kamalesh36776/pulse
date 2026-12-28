@@ -286,6 +286,8 @@ class Test250Home(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.headers["content-type"], "image/jpeg")
             self.assertIn("max-age=86400", r.headers["cache-control"])
+            self.assertIn("sandbox",
+                          r.headers["content-security-policy"])
             self.assertNotIn(b"sekret", r.content)
 
     def test_job_pause_resume_roundtrip_and_cancel_still_works(self):

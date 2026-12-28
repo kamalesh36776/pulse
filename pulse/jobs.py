@@ -109,15 +109,42 @@ class JobStore:
                 raise
 
     def start_pending(self, job_id: int, meta: dict[str, Any]) -> bool:
-        """Atomically claim a pending job, leaving cancellation requests intact."""
+        """Atomically claim a pending job, leaving cancellation requests intact.
+
+        The in-memory ``meta`` may be stale (queued before a panel
+        pause/resume landed in the DB), so DB meta is merged under it
+        and a persisted ``paused`` flag always wins — otherwise a
+        panel pause of a pending job was silently lost on start.
+        """
         with self._lock:
-            cur = self._db.execute(
-                "UPDATE jobs SET state='running', meta=? "
-                "WHERE id=? AND state='pending'",
-                (json.dumps(meta), job_id),
-            )
-            self._db.commit()
-            return cur.rowcount == 1
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT meta FROM jobs WHERE id=? AND state='pending'",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    self._db.rollback()
+                    return False
+                try:
+                    db_meta = json.loads(row[0]) if row[0] else {}
+                except (TypeError, json.JSONDecodeError):
+                    db_meta = {}
+                if not isinstance(db_meta, dict):
+                    db_meta = {}
+                merged = {**db_meta, **meta}
+                if "paused" in db_meta:
+                    merged["paused"] = db_meta["paused"]
+                cur = self._db.execute(
+                    "UPDATE jobs SET state='running', meta=? "
+                    "WHERE id=? AND state='pending'",
+                    (json.dumps(merged), job_id),
+                )
+                self._db.commit()
+                return cur.rowcount == 1
+            except Exception:
+                self._db.rollback()
+                raise
 
     def set_state(self, job_id: int, state: str, meta: dict[str, Any] | None = None) -> None:
         with self._lock:
@@ -133,25 +160,38 @@ class JobStore:
             self._db.commit()
 
     def patch_meta(self, job_id: int, **fields: Any) -> dict[str, Any]:
-        """Merge fields into a job's meta JSON (progress reporting)."""
+        """Merge fields into a job's meta JSON (progress reporting).
+
+        BEGIN IMMEDIATE makes the read-modify-write atomic across
+        processes: the bot (progress/gid) and the web panel (paused)
+        hold separate JobStore instances, so the per-instance lock
+        alone let an interleaved patch silently revert the other's
+        fields (e.g. a panel pause undone by a progress patch).
+        """
         with self._lock:
-            row = self._db.execute(
-                "SELECT meta FROM jobs WHERE id=?", (job_id,)
-            ).fetchone()
-            meta: dict[str, Any] = {}
-            if row and row[0]:
-                try:
-                    parsed = json.loads(row[0])
-                    if isinstance(parsed, dict):
-                        meta = parsed
-                except json.JSONDecodeError:
-                    log.warning("Job #%s has corrupt meta; resetting it", job_id)
-            meta.update(fields)
-            self._db.execute(
-                "UPDATE jobs SET meta=? WHERE id=?", (json.dumps(meta), job_id)
-            )
-            self._db.commit()
-            return meta
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT meta FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                meta: dict[str, Any] = {}
+                if row and row[0]:
+                    try:
+                        parsed = json.loads(row[0])
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except json.JSONDecodeError:
+                        log.warning("Job #%s has corrupt meta; resetting it", job_id)
+                meta.update(fields)
+                self._db.execute(
+                    "UPDATE jobs SET meta=? WHERE id=?",
+                    (json.dumps(meta), job_id),
+                )
+                self._db.commit()
+                return meta
+            except Exception:
+                self._db.rollback()
+                raise
 
     def request_cancel(self, job_id: int) -> dict[str, Any] | None:
         """Mark an active job cancel-requested. Returns its meta, or None

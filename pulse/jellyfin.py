@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger(__name__)
@@ -14,13 +15,39 @@ def _headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f'MediaBrowser Token="{api_key.strip()}"'}
 
 
+class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but never forward the API key cross-host.
+
+    urllib otherwise re-sends the Authorization header to whatever
+    host a redirect points at, leaking the Jellyfin key if the
+    configured URL ever redirects elsewhere (proxy misconfig,
+    compromised server). Same-host redirects (http->https upgrade)
+    keep the header.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and (
+                urllib.parse.urlparse(newurl).netloc
+                != urllib.parse.urlparse(req.full_url).netloc):
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_NoAuthRedirect())
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    return _OPENER.open(req, timeout=timeout)
+
+
 def _request(url: str, api_key: str = "", method: str = "GET",
              timeout: float = 4) -> tuple[int, dict]:
     req = urllib.request.Request(
         url, method=method, headers=_headers(api_key) if api_key else {}
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open(req, timeout=timeout) as resp:
             body = resp.read()
             try:
                 data = json.loads(body) if body else {}
@@ -82,6 +109,14 @@ import urllib.parse as _parse
 _ITEM_ID = _re.compile(r"^[0-9a-fA-F]{32}$")
 IMAGE_TYPES = ("Primary", "Backdrop", "Thumb")
 _MAX_POSTER_BYTES = 4 * 1024 * 1024
+# Raster only: image/svg+xml is scriptable, and posters are served
+# same-origin with the panel, so an SVG "poster" opened directly
+# would run script in the panel origin. Jellyfin artwork transcodes
+# to jpeg/png/webp; anything else is refused.
+_POSTER_CONTENT_TYPES = frozenset({
+    "image/jpeg", "image/png", "image/webp", "image/gif",
+    "image/avif", "image/bmp",
+})
 
 
 def valid_item_id(item_id: str) -> bool:
@@ -102,7 +137,9 @@ def _clean_item(raw: dict) -> dict | None:
     item_id = raw.get("Id") or ""
     if not valid_item_id(item_id):
         return None
-    tags = raw.get("ImageTags") or {}
+    tags = raw.get("ImageTags")
+    if not isinstance(tags, dict):
+        tags = {}
     return {
         "id": item_id,
         "name": str(raw.get("Name") or "Untitled"),
@@ -176,9 +213,9 @@ def fetch_poster(base_url: str | None, api_key: str | None,
            + f"?maxWidth={max_width}&quality=80")
     req = urllib.request.Request(url, headers=_headers(api_key))
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with _open(req, timeout=8) as resp:
             ctype = resp.headers.get_content_type() or ""
-            if not ctype.startswith("image/"):
+            if ctype not in _POSTER_CONTENT_TYPES:
                 return None
             body = resp.read(_MAX_POSTER_BYTES + 1)
             if not body or len(body) > _MAX_POSTER_BYTES:

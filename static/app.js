@@ -367,12 +367,18 @@ async function drawChart() {
   // gate, wiping whatever the user has typed. Only poll authed.
   if ($("#app").classList.contains("hidden")) return;
   const cv = $("#speedChart"); if (!cv) return;
+  const cssW = cv.clientWidth, cssH = 180;
+  if (!cssW) return;  // Overview hidden: don't poll or size to a guess
   try {
     const h = await api("/api/history");
     const samples = h.samples || [];
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const cssW = cv.clientWidth || 800, cssH = 180;
-    if (cv.width !== cssW * dpr) { cv.width = cssW * dpr; cv.height = cssH * dpr; }
+    // Round the backing size: at fractional DPR (1.25/1.5/2.625)
+    // cssW*dpr is fractional, canvas width truncates to an integer,
+    // and an exact comparison then reset (cleared) the canvas on
+    // every poll.
+    const bw = Math.round(cssW * dpr), bh = Math.round(cssH * dpr);
+    if (cv.width !== bw || cv.height !== bh) { cv.width = bw; cv.height = bh; }
     const ctx = cv.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const W = cssW, H = cssH;
@@ -455,6 +461,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const nav = ev.target.closest("nav button");
     if (nav && nav.dataset.view === "library") loadLibrary(libPath);
     if (nav && nav.dataset.view === "settings") loadSettings();
+    if (nav && nav.dataset.view === "overview") drawChart();
   });
   setInterval(drawChart, 2500);
 });
@@ -526,14 +533,17 @@ function renderHero(it) {
 }
 
 let homeLoadedFor = null;
+let homeSeq = 0;
 async function loadHome(q = "") {
   const wall = $("#posterWall"); if (!wall) return;
   if ($("#app").classList.contains("hidden")) return;
+  const seq = ++homeSeq;  // only the latest request may paint
   if (!q) wall.innerHTML = Array.from({length: 12}, () =>
     `<div class="poster skeleton"><div class="art"></div>
      <div class="pmeta"><div class="sk-line"></div><div class="sk-line short"></div></div></div>`).join("");
   try {
     const d = await api("/api/home" + (q ? "?q=" + encodeURIComponent(q) : ""));
+    if (seq !== homeSeq) return;  // stale search response
     homeLoadedFor = q;
     $("#homeWallTitle").textContent = q ? `Results for “${q}”` : "Recently added";
     const hint = $("#homeHint");
