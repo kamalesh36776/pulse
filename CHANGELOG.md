@@ -4,6 +4,14 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.3] - 2026-12-29
+
+### Fixed
+- Cancelling a queued job via Telegram now forgets its ID in
+  the bot's known-pending set, so a later panel Retry
+  (cancelled -> pending) is picked up by the running bot
+  instead of being skipped until restart.
+
 ## [2.8.2] - 2026-12-29
 
 ### Fixed

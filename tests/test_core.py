@@ -1410,6 +1410,35 @@ class Test242BotFixes(unittest.IsolatedAsyncioTestCase):
                 pass
             svc.store.close()
 
+    async def test_cancel_queued_then_retry_is_picked_up(self):
+        # 2.8.3: cancelling a queued job via Telegram must forget
+        # its ID, else a later panel Retry (cancelled -> pending)
+        # is skipped by the pending poller until bot restart.
+        import asyncio
+        from collections import deque
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            svc, _ = self._service(tmp)
+            meta = {"type": "file", "chat_id": 1, "msg_id": 2}
+            jid = svc.store.enqueue(meta, str(dest))
+            svc.queue = deque([(None, str(dest), meta, jid)])
+            svc._known_pending_ids = {jid}
+            svc._queue_event = asyncio.Event()
+
+            await svc._cancel(None, jid, quiet=True)
+            self.assertEqual(svc.store.get_state(jid), "cancelled")
+            self.assertEqual(list(svc.queue), [])
+            self.assertNotIn(jid, svc._known_pending_ids)
+
+            # Panel Retry: cancelled -> pending, poller re-queues it.
+            self.assertTrue(svc.store.retry_job(jid))
+            svc._recover_pending_added_after_startup()
+            self.assertEqual([item[3] for item in svc.queue], [jid])
+            self.assertIn(jid, svc._known_pending_ids)
+            svc.store.close()
+
 
 class Test243FloodWait(unittest.TestCase):
     def test_flood_wait_seconds(self):

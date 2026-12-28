@@ -890,6 +890,10 @@ class BotService:
         for item in list(self.queue):
             if item[3] == target:
                 self.queue.remove(item)
+                # Forget it so a later panel Retry (cancelled ->
+                # pending) is picked up by the pending poller
+                # instead of skipped as already-known.
+                self._known_pending_ids.discard(target)
                 self.store.set_state(target, "cancelled")
                 if not quiet:
                     self._delete_later(await self.reply(
