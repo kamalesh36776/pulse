@@ -187,12 +187,10 @@ class JobContext:
     def ensure_staging(self) -> Path:
         staging = self.staging_dir
         staging.mkdir(parents=True, exist_ok=True)
-        # qBittorrent runs as uid 1000; every level must be writable.
+        # qBittorrent runs as uid 1000; every level must be writable
+        # (QBIT_UID/QBIT_GID -> chown+775, else 777; see 2.2).
         for parent in (staging, staging.parent, staging.parent.parent):
-            try:
-                os.chmod(parent, 0o777)
-            except OSError:
-                pass
+            _ensure_dest_writable(str(parent), self.env)
         if self.meta.get("staging") != str(staging):
             self.meta["staging"] = str(staging)
             try:
@@ -285,11 +283,31 @@ def refresh_jellyfin_after_cancel(env: dict | None) -> bool:
         return False
 
 
-def check_disk(dest: str, min_free_gb: int) -> None:
-    """Refuse to start when the destination volume is nearly full."""
+def check_disk(dest: str, min_free_gb: int,
+               needed_bytes: int = 0) -> None:
+    """Refuse to start/continue without room for the file + reserve."""
     os.makedirs(dest, exist_ok=True)
-    if shutil.disk_usage(dest).free < min_free_gb * 1024**3:
-        raise RuntimeError(f"⚠️ Less than {min_free_gb}GB free on disk!")
+    free = shutil.disk_usage(dest).free
+    reserve = min_free_gb * 1024**3
+    if free < needed_bytes + reserve:
+        need_gb = (needed_bytes + reserve) / 1024**3
+        raise RuntimeError(
+            f"⚠️ Not enough disk space: need ~{need_gb:.1f} GB "
+            f"(incl. {min_free_gb} GB reserve), "
+            f"{free / 1024**3:.1f} GB free.")
+
+
+def stall_timeout_secs(env: dict | None) -> int:
+    """Zero-progress stall limit (STALL_TIMEOUT_MINS, default 30).
+
+    0 disables. Only *zero* progress counts — a slow torrent that
+    is still moving bytes never trips this.
+    """
+    try:
+        return max(0, int((env or {}).get("STALL_TIMEOUT_MINS")
+                          or 30)) * 60
+    except (TypeError, ValueError):
+        return 30 * 60
 
 
 def _delete_partial_files(paths, dest: str) -> int:
@@ -493,6 +511,10 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
     if known_paths:
         ctx.meta["files"] = known_paths
     pause_applied: bool | None = None  # what we last set on this GID
+    disk_checked = False
+    stall_secs = stall_timeout_secs(ctx.env)
+    last_bytes = 0
+    last_progress_at = time.monotonic()
 
     async def enforce_pause() -> None:
         """Apply the job's paused flag to the CURRENT gid.
@@ -575,6 +597,22 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                 await enforce_pause()
                 continue
 
+            # Size-aware disk guard once the real total is known,
+            # and a zero-progress stall watchdog (paused exempt).
+            if current.total_length and not disk_checked:
+                disk_checked = True
+                check_disk(ctx.dest, getattr(ctx.settings, "min_free_gb", 0),
+                           needed_bytes=max(
+                               0, current.total_length
+                               - current.completed_length))
+            if ctx.paused() or current.completed_length > last_bytes:
+                last_bytes = current.completed_length
+                last_progress_at = time.monotonic()
+            elif stall_secs > 0 and \
+                    time.monotonic() - last_progress_at > stall_secs:
+                raise RuntimeError(
+                    f"Stalled: no progress for {stall_secs // 60}m "
+                    f"(peers={getattr(current, 'connections', 0) or 0}).")
             is_metadata = bool(getattr(current, "is_metadata", False))
             bytes_done = bool(current.total_length) and (
                 current.completed_length >= current.total_length
@@ -687,17 +725,26 @@ async def _resume_or_add(ctx: JobContext, msg: Any, icon: str, title: str,
     await _watch_aria2(ctx, msg, download, icon, title)
 
 
-def _ensure_dest_writable(dest: str) -> None:
+def _ensure_dest_writable(dest: str,
+                          env: dict[str, str] | None = None) -> None:
     """Library subdirs were root-owned 755; qBittorrent (uid 1000)
     could not write save_path once useDownloadPath=false, so every
-    torrent landed in state=error (jobs 32-34). Create + chmod
-    permissive, best effort (Pulse container runs as root)."""
+    torrent landed in state=error (jobs 32-34). Create + make
+    writable, best effort (Pulse container runs as root). With
+    QBIT_UID/QBIT_GID set, chown + 775 instead of world-writable.
+    """
     try:
         d = Path(dest)
         d.mkdir(parents=True, exist_ok=True)
-        os.chmod(d, 0o777)
-    except OSError as exc:
-        log.warning("dest %s not made writable: %s", dest, exc)
+        uid = (env or {}).get("QBIT_UID") or os.getenv("QBIT_UID")
+        gid = (env or {}).get("QBIT_GID") or os.getenv("QBIT_GID")
+        if uid and gid:
+            os.chown(d, int(uid), int(gid))
+            os.chmod(d, 0o775)
+        else:
+            os.chmod(d, 0o777)
+    except (OSError, ValueError) as exc:
+        log.warning("dest %s permissions not updated: %s", dest, exc)
 
 def _qbit_save_path(ctx: JobContext) -> str:
     """Save path as qBittorrent sees it: per-job staging, so partials
@@ -768,6 +815,10 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
     fail_count = 0
     pause_applied: bool | None = None
     error_recovered = False
+    disk_checked = False
+    stall_secs = stall_timeout_secs(ctx.env)
+    last_bytes = 0
+    last_progress_at = time.monotonic()
 
     async def enforce_pause() -> None:
         nonlocal pause_applied
@@ -835,7 +886,20 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                     "recheck+start did not clear it.")
             if state in ("moving", "checkingUP", "checkingDL",
                          "checkingResumeData"):
+                last_progress_at = time.monotonic()
                 continue  # qBittorrent still moving/checking files
+            if total and not disk_checked:
+                disk_checked = True
+                check_disk(ctx.dest, getattr(ctx.settings, "min_free_gb", 0),
+                           needed_bytes=max(0, total - done))
+            if ctx.paused() or done > last_bytes:
+                last_bytes = done
+                last_progress_at = time.monotonic()
+            elif stall_secs > 0 and progress < 1.0 and \
+                    time.monotonic() - last_progress_at > stall_secs:
+                raise RuntimeError(
+                    f"Stalled: no progress for {stall_secs // 60}m "
+                    f"(peers={peers}).")
             complete = progress >= 1.0 or state in (
                 "uploading", "stalledUP", "pausedUP", "stoppedUP", "forcedUP", "queuedUP")
             if complete and total:
@@ -1304,6 +1368,8 @@ async def file_dl(ctx: JobContext) -> None:
         last_sidecar_save = now
         chunks_since_save = 0
 
+    check_disk(ctx.dest, getattr(ctx.settings, "min_free_gb", 0),
+               needed_bytes=max(0, total - already))
     fd = -1
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)

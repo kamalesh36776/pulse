@@ -28,7 +28,7 @@ class TestWebPanel(unittest.TestCase):
         settings = Settings(data_dir=root / "data", library_root=root / "library")
         # TestClient has no real source IP; guard logic is unit-tested in test_core
         os.environ["PULSE_ALLOW_PUBLIC"] = "true"
-        self.client = TestClient(create_app(settings))
+        self.client = TestClient(create_app(settings), headers={"X-Pulse-CSRF": "1"})
 
     def tearDown(self):
         os.environ.pop("PULSE_ALLOW_PUBLIC", None)
@@ -122,7 +122,9 @@ class TestPanel240(unittest.TestCase):
         self.settings.ensure_dirs()
         (self.settings.library_root / "movies" / "Film (2024).mkv").write_bytes(b"x" * 10)
         os.environ["PULSE_ALLOW_PUBLIC"] = "true"
-        self.client = TestClient(create_app(self.settings), raise_server_exceptions=False)
+        self.client = TestClient(create_app(self.settings),
+                                 raise_server_exceptions=False,
+                                 headers={"X-Pulse-CSRF": "1"})
         self.client.post("/api/setup-admin", data={"user": "k", "password": "secret1"})
     def tearDown(self):
         os.environ.pop("PULSE_ALLOW_PUBLIC", None)
@@ -181,7 +183,7 @@ class TestPanel240(unittest.TestCase):
                 "cleanup_complete_secs": 30, "cleanup_transient_secs": 10,
                 "tg_parallel": 4})
             applied.clear()
-            with TestClient(create_app(self.settings),
+            with TestClient(create_app(self.settings), headers={"X-Pulse-CSRF": "1"},
                             raise_server_exceptions=False):
                 pass  # entering the client runs the lifespan
         self.assertEqual(applied, [123])
@@ -240,7 +242,7 @@ class Test250Home(unittest.TestCase):
                                  library_root=root / "library")
         self.settings.ensure_dirs()
         os.environ["PULSE_ALLOW_PUBLIC"] = "true"
-        self.client = TestClient(create_app(self.settings),
+        self.client = TestClient(create_app(self.settings), headers={"X-Pulse-CSRF": "1"},
                                  raise_server_exceptions=False)
 
     def tearDown(self):
@@ -324,7 +326,7 @@ class Test260QBitSettings(unittest.TestCase):
         from pulse.web import create_app
         self.settings = Settings(data_dir=root / "data",
                                  library_root=root / "library")
-        self.client = TestClient(create_app(self.settings),
+        self.client = TestClient(create_app(self.settings), headers={"X-Pulse-CSRF": "1"},
                                  raise_server_exceptions=False)
 
     def tearDown(self):
@@ -364,7 +366,7 @@ class Test273GeminiWeb(unittest.TestCase):
         from pulse.web import create_app
         self.settings = Settings(data_dir=root / "data",
                                  library_root=root / "library")
-        self.client = TestClient(create_app(self.settings))
+        self.client = TestClient(create_app(self.settings), headers={"X-Pulse-CSRF": "1"})
         self.client.post("/api/setup-admin",
                          data={"user": "k", "password": "secret1"})
 
@@ -395,6 +397,68 @@ class Test273GeminiWeb(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         jobs = self.client.get("/api/state").json()["jobs"]
         self.assertTrue(any(j["type"] == "gdrive" for j in jobs))
+
+
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class Test280Panel(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        from pulse.config import Settings
+        from pulse.web import create_app
+        self.settings = Settings(data_dir=root / "data",
+                                 library_root=root / "library")
+        self.settings.ensure_dirs()
+        self.client = TestClient(create_app(self.settings),
+                                 headers={"X-Pulse-CSRF": "1"})
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+
+    def test_csrf_header_required_for_mutations(self):
+        from fastapi.testclient import TestClient as TC
+
+        from pulse.web import create_app
+        bare = TC(create_app(self.settings))
+        # No header -> 403 even with the session cookie copied over.
+        bare.cookies.update(self.client.cookies)
+        self.assertEqual(bare.post("/api/logout").status_code, 403)
+        self.assertEqual(
+            bare.post("/api/logout",
+                      headers={"X-Pulse-CSRF": "1"}).status_code, 200)
+        # GETs are unaffected.
+        self.assertEqual(bare.get("/healthz").status_code, 200)
+
+    def test_retry_and_clear_finished_routes(self):
+        added = self.client.post("/api/add", data={
+            "url": "https://example.com/retry.mkv", "folder": "movies"})
+        job_id = added.json()["job_id"]
+        # Pending cannot retry; cancelled can.
+        self.assertEqual(
+            self.client.post(f"/api/job/{job_id}/retry").status_code, 400)
+        self.client.post(f"/api/job/{job_id}/cancel")
+        r = self.client.post(f"/api/job/{job_id}/retry")
+        self.assertEqual(r.status_code, 200)
+        jobs = self.client.get("/api/state").json()["jobs"]
+        job = next(j for j in jobs if j["id"] == job_id)
+        self.assertEqual(job["state"], "pending")
+        self.assertFalse(job["paused"])
+        # Clear only removes finished rows, not the pending retry.
+        r = self.client.post("/api/jobs/clear")
+        self.assertEqual(r.json()["removed"], 0)
+        self.client.post(f"/api/job/{job_id}/cancel")
+        r = self.client.post("/api/jobs/clear")
+        self.assertEqual(r.json()["removed"], 1)
+
+    def test_state_includes_qbit_list(self):
+        state = self.client.get("/api/state").json()
+        self.assertIn("qbit", state)
+        self.assertEqual(state["qbit"], [])  # unconfigured -> empty
+
 
 
 if __name__ == "__main__":

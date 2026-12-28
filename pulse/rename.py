@@ -57,6 +57,20 @@ _RE_RELEASE_TAGS = re.compile(
 _RE_SITE_PREFIX = re.compile(
     r"^(?:www\.)?(?:[\w-]+\.)+(?:com|net|org|io|in|me|cc|xyz|de|gg|bz|to|vip|site|online)\s*[-–—]\s*",
     re.IGNORECASE)
+_RE_SAMPLE = re.compile(r"\bsample\b", re.IGNORECASE)
+_SAMPLE_MAX_BYTES = 100 * 1024 * 1024  # 100 MB
+
+
+def _is_sample_video(path: Path) -> bool:
+    """Small file/folder literally named 'sample' (release extra)."""
+    if _RE_SAMPLE.search(path.stem) or _RE_SAMPLE.search(path.parent.name):
+        try:
+            return path.stat().st_size < _SAMPLE_MAX_BYTES
+        except OSError:
+            return False
+    return False
+
+
 MEDIA_EXT_RE = re.compile(
     r"\.(mkv|mp4|avi|mov|m4v|wmv|flv|ts|webm|mp3|flac|aac|m4a)$", re.IGNORECASE
 )
@@ -222,12 +236,56 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
     """
     root = Path(dest).resolve()
     renamed: list[str] = []
+    # Sample extras are only skipped when a real feature is also
+    # present — a lone 'Sample.mkv' the user asked for is kept.
+    media = [Path(i).resolve() for i in paths
+             if Path(i).resolve().is_relative_to(root)
+             and Path(i).is_file() and MEDIA_EXT_RE.search(Path(i).name)]
+    has_feature = any(not _is_sample_video(p) for p in media)
+    single_video = len([p for p in media
+                        if not _is_sample_video(p)]) == 1
+
+    def rescue_subs(path: Path, target: Path) -> None:
+        """Subs/ subfolder subtitles -> beside the renamed feature.
+
+        Only for a single-video torrent: with several episodes there
+        is no unambiguous owner. Symlinks are never followed out.
+        """
+        if not single_video:
+            return
+        for sub_dir_name in ("Subs", "Subtitles", "subs", "subtitles"):
+            sub_dir = path.parent / sub_dir_name
+            if not (sub_dir.is_dir() and not sub_dir.is_symlink()):
+                continue
+            for idx, sub in enumerate(sorted(sub_dir.rglob("*")), 1):
+                if (not sub.is_file() or sub.is_symlink()
+                        or sub.suffix.lower()
+                        not in (".srt", ".ass", ".vtt", ".sub")):
+                    continue
+                if not sub.resolve().is_relative_to(sub_dir.resolve()):
+                    continue
+                lang = re.sub(r"^\d+[_.-]*", "", sub.stem).strip(" ._-")
+                lang = re.sub(r"[^A-Za-z0-9_-]+", "-", lang).strip("-")
+                suffix = f".{lang}" if lang else f".sub{idx}"
+                sub_target = target.with_name(truncate_filename(
+                    target.stem + suffix + sub.suffix.lower()))
+                if not sub_target.exists():
+                    sub.rename(sub_target)
+            try:
+                sub_dir.rmdir()
+            except OSError:
+                pass
+
     for item in paths:
         try:
             path = Path(item).resolve()
             if not path.is_relative_to(root) or not path.is_file():
                 continue
             if not MEDIA_EXT_RE.search(path.name):
+                continue
+            if has_feature and _is_sample_video(path):
+                path.unlink(missing_ok=True)
+                log.info("Skipped & removed sample file: %s", path.name)
                 continue
             clean = smart_rename(path.name)
             ep = re.search(
@@ -246,6 +304,7 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
                 # qBittorrent watcher fails a completed download
                 # whose name needed no change.
                 renamed.append(target.name)
+                rescue_subs(path, target)
                 clean_mkv_titles(target)
                 continue
             if target.exists():
@@ -267,6 +326,7 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
                         target.stem + (f".{lang}" if lang else "") + sub_ext))
                     if not sub_target.exists():
                         sub.rename(sub_target)
+            rescue_subs(path, target)
             renamed.append(target.name)
             clean_mkv_titles(target)
             # Prune release junk (YTSProxies.txt, cover jpg, nfo) and the

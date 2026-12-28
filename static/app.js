@@ -19,7 +19,9 @@ function toast(msg, err=false) {
 }
 
 async function api(url, opts={}) {
-  const res = await fetch(url, { credentials: "same-origin", ...opts });
+  // CSRF header required by the panel guard on mutating calls.
+  const headers = { "X-Pulse-CSRF": "1", ...(opts.headers || {}) };
+  const res = await fetch(url, { credentials: "same-origin", ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     const msg = data.error || data.detail || "Wrong username or password";
@@ -217,7 +219,9 @@ function render(s) {
   $("#jobList").innerHTML = (s.jobs || []).length ? s.jobs.map(j =>
     rowHtml(`#${j.id} · ${j.name}`, `${j.type} · ${j.state} · ${j.dest || ""}`, j.progress,
       (j.state === "running" || j.state === "pending")
-        ? `<button data-job="${j.id}">Cancel</button>` : "")
+        ? `<button data-job="${j.id}">Cancel</button>`
+        : (j.state === "failed" || j.state === "cancelled")
+          ? `<button data-retry="${j.id}">Retry</button>` : "")
   ).join("") : `<div class="empty"><strong>Queue is empty</strong>New Telegram files and links will land here with progress.</div>`;
 
   $("#logBox").textContent = s.log || "(no log yet)";
@@ -349,6 +353,17 @@ function bind() {
       try { await api(`/api/job/${j.dataset.job}/cancel`, { method: "POST" }); refresh(); }
       catch(e){ toast(e.message,true); }
     }
+    const r = ev.target.closest("[data-retry]");
+    if (r) {
+      try { await api(`/api/job/${r.dataset.retry}/retry`, { method: "POST" }); toast("Re-queued"); refresh(); }
+      catch(e){ toast(e.message,true); }
+    }
+    if (ev.target.closest("#clearJobsBtn")) {
+      try {
+        const d = await api("/api/jobs/clear", { method: "POST" });
+        toast(`Cleared ${d.removed} finished job(s)`); refresh();
+      } catch(e){ toast(e.message,true); }
+    }
   });
 }
 
@@ -373,14 +388,19 @@ async function boot() {
 
 bind();
 boot();
-setInterval(() => { if (!$("#app").classList.contains("hidden")) refresh(); }, 2500);
+setInterval(() => {
+  if (!document.hidden && !$("#app").classList.contains("hidden")) refresh();
+}, 2500);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !$("#app").classList.contains("hidden")) refresh();
+});
 
 // --- 2.4.0: speed chart, library browser, settings ---
 let libPath = "";
 async function drawChart() {
   // Logged out, /api/history 401s and api() re-renders the login
   // gate, wiping whatever the user has typed. Only poll authed.
-  if ($("#app").classList.contains("hidden")) return;
+  if (document.hidden || $("#app").classList.contains("hidden")) return;
   const cv = $("#speedChart"); if (!cv) return;
   const cssW = cv.clientWidth, cssH = 180;
   if (!cssW) return;  // Overview hidden: don't poll or size to a guess

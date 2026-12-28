@@ -4,6 +4,33 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-29
+
+### Added
+- Resilience: bot auto-restart watchdog in the panel (backoff,
+  max 5 consecutive crashes, never fights a deliberate panel /
+  Telegram-login stop, shutdown is not treated as a crash);
+  zero-restart config reload — panel Jellyfin/qBittorrent saves
+  SIGHUP the bot to reload .env and every job re-reads .env, so
+  engine/Jellyfin changes apply from the next job.
+- Size-aware disk guard (file size + reserve) in Telegram,
+  aria2 and qBittorrent watchers; zero-progress stall watchdog
+  (STALL_TIMEOUT_MINS, default 30, 0 disables, paused exempt —
+  slow-but-moving torrents never trip it).
+- Rename polish: sample extras (<100 MB, only when a feature is
+  present) skipped; Subs/Subtitles subfolder subtitles rescued
+  beside single-video features.
+- qBittorrent staging permissions honour QBIT_UID/QBIT_GID
+  (chown + 775) instead of always 777.
+- Panel: Retry button for failed/cancelled jobs and Clear
+  finished (routes + job-store retry/clear/prune, prune to 500
+  finished rows at bot startup; retry clears paused/progress and
+  is picked up by the running bot); live qBittorrent transfers
+  in /api/state (2 s cache, speed de-duplicated); CSRF header
+  guard on mutating API calls; background tabs pause polling.
+- Modular refactor blueprint (downloaders/ + web/ packages)
+  noted as future work, not done in this release.
+
 ## [2.7.3] - 2026-12-29
 
 ### Fixed

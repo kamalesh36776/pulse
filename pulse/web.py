@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -57,6 +58,13 @@ class BotProcess:
         self.settings = settings
         self._proc: subprocess.Popen | None = None
         self._log_handle: Any = None
+        # True after any deliberate stop (panel Stop, Telegram
+        # login/dialog flows): the watchdog must not fight it.
+        # start() clears it. _ever_started stops the watchdog
+        # from starting a bot that was never autostarted.
+        self.explicitly_stopped: bool = False
+        self._ever_started: bool = False
+        self._started_at: float = 0.0
 
     def running(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:
@@ -65,6 +73,7 @@ class BotProcess:
         return False
 
     def start(self) -> str:
+        self.explicitly_stopped = False
         if self.running():
             return "already running"
         if not self.settings.configured():
@@ -81,10 +90,13 @@ class BotProcess:
             stdout=self._log_handle, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        self._ever_started = True
+        self._started_at = time.monotonic()
         log.info("Bot started (pid %s)", self._proc.pid)
         return "started"
 
     def stop(self) -> str:
+        self.explicitly_stopped = True
         if not self.running():
             return "already stopped"
         assert self._proc is not None
@@ -100,6 +112,22 @@ class BotProcess:
             self._log_handle = None
         log.info("Bot stopped")
         return "stopped"
+
+    def reload_config(self) -> None:
+        """SIGHUP the bot to reload /data/.env without restarting.
+
+        Skipped while the bot is still booting (handler may not be
+        registered yet, and default SIGHUP kills); the per-job env
+        refresh in the bot covers that window anyway.
+        """
+        if not self.running() or self._proc is None:
+            return
+        if time.monotonic() - self._started_at < 10:
+            return
+        try:
+            self._proc.send_signal(signal.SIGHUP)
+        except (ProcessLookupError, OSError):
+            pass
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -150,7 +178,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.warning("Could not reapply saved aria2 speed limit: %s", exc)
         if settings.configured():
             log.info("Bot autostart: %s", bot.start())
+
+        async def _bot_watchdog() -> None:
+            """Restart a crashed bot with backoff (max 5 in a row).
+
+            Never fights a deliberate stop (panel Stop, Telegram
+            login flows set explicitly_stopped via stop()), never
+            starts an unconfigured/never-started bot, and a bot
+            that stays up 60s resets the failure count — so a
+            deploy restart-loop cannot spin forever.
+            """
+            failures = 0
+            backoff = 5
+            up_since: float | None = None
+            while True:
+                await asyncio.sleep(5)
+                if (bot.explicitly_stopped or not bot._ever_started
+                        or not settings.configured()):
+                    failures = 0
+                    backoff = 5
+                    up_since = None
+                    continue
+                if bot.running():
+                    if up_since is None:
+                        up_since = time.monotonic()
+                    elif time.monotonic() - up_since > 60:
+                        failures = 0
+                        backoff = 5
+                    continue
+                up_since = None
+                failures += 1
+                if failures > 5:
+                    log.error("Bot crashed 5 times in a row; "
+                              "pausing auto-restart (panel Start "
+                              "re-enables it)")
+                    bot.explicitly_stopped = True
+                    failures = 0
+                    backoff = 5
+                    continue
+                log.warning("Bot exited unexpectedly; restarting "
+                            "in %ss (try %s/5)", backoff, failures)
+                await asyncio.sleep(backoff)
+                if not bot.explicitly_stopped:
+                    bot.start()
+                backoff = min(60, backoff * 2)
+
+        watchdog_task = asyncio.create_task(_bot_watchdog())
         yield
+        # Watchdog first: shutdown must not look like a crash.
+        watchdog_task.cancel()
+        await asyncio.gather(watchdog_task, return_exceptions=True)
         bot.stop()
         with _store_lock:
             if _shared_store[0] is not None:
@@ -166,6 +243,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ip_allowed(client_ip):
             log.warning("Rejected panel request from non-private IP %s", client_ip)
             return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        # CSRF: mutating API calls must carry the custom header
+        # app.js api() sends. A cross-site form/fetch cannot set
+        # it without a CORS preflight this panel never approves,
+        # so a malicious LAN page cannot drive the panel with the
+        # admin cookie. (SameSite=Lax already blocks most of it;
+        # this is defence in depth.)
+        if request.method in ("POST", "PUT", "DELETE") \
+                and request.url.path.startswith("/api/") \
+                and request.headers.get("x-pulse-csrf") != "1":
+            return JSONResponse({"ok": False, "error": "csrf"},
+                                status_code=403)
         return await call_next(request)
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -330,11 +418,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log_tail = "\n".join(
                 settings.bot_log.read_text(errors="replace").splitlines()[-50:]
             )
-        # aria2 jobs appear in both lists; count their speed once.
+        def _fetch_qbit() -> list:
+            client = qbit()
+            if client is None:
+                return []
+            try:
+                return [{
+                    "hash": t.get("hash", ""),
+                    "name": t.get("name", ""),
+                    "status": t.get("state", ""),
+                    "progress": round(
+                        float(t.get("progress") or 0) * 100, 1),
+                    "done": int(t.get("downloaded") or 0),
+                    "total": int(t.get("size")
+                                 or t.get("total_size") or 0),
+                    "speed": int(t.get("dlspeed") or 0),
+                    "peers": int(t.get("num_seeds") or 0)
+                             + int(t.get("num_leechs") or 0),
+                } for t in client.list_pulse()]
+            except Exception as exc:
+                log.debug("state: qBittorrent unavailable: %s", exc)
+                return []
+
+        qbit_downloads = cached("qbit_list", 2.0, _fetch_qbit)
+        # aria2/qBit jobs appear in both lists; count speed once.
         aria_gids = {d["gid"] for d in aria_downloads}
-        total_speed = sum(d["speed"] for d in aria_downloads) + sum(
-            (j.get("speed") or 0) for j in jobs
-            if j.get("state") == "running" and j.get("gid") not in aria_gids)
+        qbit_hashes = {d["hash"] for d in qbit_downloads}
+        total_speed = sum(d["speed"] for d in aria_downloads) \
+            + sum(d["speed"] for d in qbit_downloads) + sum(
+                (j.get("speed") or 0) for j in jobs
+                if j.get("state") == "running"
+                and j.get("gid") not in aria_gids
+                and j.get("qbit_hash") not in qbit_hashes)
         speed_history.append({"t": int(time.time()), "speed": total_speed})
         smb_cfg = web_config.load().get("smb") or {}
         share = smb_cfg.get("share") or "library"
@@ -373,6 +488,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
             "jobs": jobs,
             "aria": aria_downloads,
+            "qbit": qbit_downloads,
             "log": log_tail,
             "security": {
                 "bind": f"{LAN_HOST}:{settings.web_port}",
@@ -544,6 +660,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         key = key.strip() or settings.env_values().get("JELLYFIN_KEY", "")
         settings.update_env({"JELLYFIN_URL": url, "JELLYFIN_KEY": key})
         _status_cache.pop(f"jellyfin:{url}", None)
+        bot.reload_config()
         result = jellyfin_mod.status(url, key)
         return {"ok": result["ok"], "detail": result["detail"]}
 
@@ -574,6 +691,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if password:
             update["QBIT_PASSWORD"] = password
         env = settings.update_env(update)
+        _status_cache.pop("qbit_list", None)
+        bot.reload_config()
         client = client_from_env(env)
         if client is None:
             return {"ok": engine == "aria2",
@@ -583,7 +702,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             client.ensure_category()
             return {"ok": True,
                     "detail": f"Saved. qBittorrent {version} reachable, "
-                              f"engine={engine}. Restart bot to apply."}
+                              f"engine={engine}. Applies from the "
+                              f"next job (no bot restart needed)."}
         except Exception as exc:
             return {"ok": False,
                     "detail": f"Saved, but qBittorrent test failed: {exc}"}
@@ -755,6 +875,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # never execute anything in the panel origin.
             "Content-Security-Policy": "default-src 'none'; sandbox",
         })
+
+    @app.post("/api/job/{job_id}/retry")
+    def retry_job(req: Request, job_id: int):
+        if not authed_user(req):
+            return deny()
+        store = jobs_store()
+        if store is None or not store.retry_job(job_id):
+            return JSONResponse(
+                {"ok": False,
+                 "error": "Only failed/cancelled jobs can be retried"},
+                status_code=400)
+        return {"ok": True, "detail": f"Job #{job_id} re-queued"}
+
+    @app.post("/api/jobs/clear")
+    def clear_jobs(req: Request):
+        if not authed_user(req):
+            return deny()
+        store = jobs_store()
+        removed = store.clear_finished() if store else 0
+        return {"ok": True, "removed": removed}
 
     @app.post("/api/job/{job_id}/{action}")
     def job_pause_resume(req: Request, job_id: int, action: str):

@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v   (or pytest)
 """
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -15,6 +16,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Test tmpfs is far smaller than the 5 GB production disk reserve;
+# the size-aware guard itself is unit-tested with mocked usage.
+os.environ.setdefault("MIN_FREE_GB", "0")
 
 from pulse.auth import WebConfig, hash_password, verify_password
 from pulse.commands import classify_url, extract_url, parse_message
@@ -2418,6 +2422,112 @@ class Test273Staging(unittest.TestCase):
             cleanup_cancelled_job(None, str(dest),
                                   {"staging": str(staging)})
             self.assertFalse(staging.exists())
+
+
+class Test280UpgradePack(unittest.TestCase):
+    def test_retry_clear_prune(self):
+        from pulse.jobs import JobStore
+        with tempfile.TemporaryDirectory() as td:
+            store = JobStore(Path(td) / "jobs.db")
+            ids = []
+            for i in range(6):
+                jid = store.enqueue(
+                    {"type": "http", "url": f"https://e/{i}.mkv"}, td)
+                ids.append(jid)
+            store.set_state(ids[0], "done")
+            store.set_state(ids[1], "failed")
+            store.patch_meta(ids[1], paused=True, progress=42)
+            store.set_state(ids[2], "cancelled")
+            # retry: failed/cancelled only, paused+progress cleared
+            self.assertTrue(store.retry_job(ids[1]))
+            job = store.get(ids[1])
+            self.assertEqual(job["state"], "pending")
+            self.assertFalse(job["meta"]["paused"])
+            self.assertEqual(job["meta"]["progress"], 0)
+            self.assertFalse(store.retry_job(ids[0]))   # done
+            self.assertFalse(store.retry_job(ids[3]))   # pending
+            # prune keeps newest finished, never active
+            store.set_state(ids[3], "done")
+            store.set_state(ids[4], "failed")
+            self.assertEqual(store.prune_old(keep=2), 2)
+            states = {j["id"]: j["state"] for j in store.recent(20)}
+            self.assertEqual(states[ids[5]], "pending")
+            self.assertEqual(states[ids[1]], "pending")
+            # clear_finished removes the rest of the finished
+            self.assertEqual(store.clear_finished(), 2)
+            self.assertEqual(
+                {j["state"] for j in store.recent(20)}, {"pending"})
+            store.close()
+
+    def test_check_disk_size_aware_and_stall_timeout(self):
+        from unittest.mock import patch
+
+        from pulse.downloaders import check_disk, stall_timeout_secs
+        usage = type("U", (), {"free": 10 * 1024**3})()
+        with tempfile.TemporaryDirectory() as td, \
+                patch("pulse.downloaders.shutil.disk_usage",
+                      return_value=usage):
+            check_disk(td, 5)                      # reserve only: ok
+            check_disk(td, 5, needed_bytes=4 * 1024**3)  # fits
+            with self.assertRaises(RuntimeError):
+                check_disk(td, 5, needed_bytes=6 * 1024**3)
+        self.assertEqual(stall_timeout_secs({}), 1800)
+        self.assertEqual(stall_timeout_secs(
+            {"STALL_TIMEOUT_MINS": "0"}), 0)
+        self.assertEqual(stall_timeout_secs(
+            {"STALL_TIMEOUT_MINS": "junk"}), 1800)
+
+    def test_sample_skipped_only_with_feature_and_subs_rescued(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = root / "Movie.2024.1080p"
+            (rel / "Subs").mkdir(parents=True)
+            feature = rel / "Movie.2024.1080p.WEB-DL.mkv"
+            feature.write_bytes(b"x" * 10)
+            sample = rel / "sample.mkv"
+            sample.write_bytes(b"x" * 10)
+            (rel / "Subs" / "2_English.srt").write_text("hi")
+            (rel / "Subs" / "Tamil.srt").write_text("hi")
+            renamed = rename_media_files(
+                [str(feature), str(sample)], root)
+            self.assertEqual(renamed, ["Movie (2024).mkv"])
+            self.assertFalse(sample.exists())
+            out = root / "Movie (2024)"
+            self.assertTrue((out / "Movie (2024).mkv").exists())
+            self.assertTrue((out / "Movie (2024).English.srt").exists())
+            self.assertTrue((out / "Movie (2024).Tamil.srt").exists())
+        # Lone sample is the user's file: kept.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lone = root / "Sample.mkv"
+            lone.write_bytes(b"x" * 10)
+            renamed = rename_media_files([str(lone)], root)
+            self.assertEqual(len(renamed), 1)  # kept, not deleted
+            self.assertTrue((root / renamed[0]).exists())
+
+    def test_ensure_dest_writable_uid_gid(self):
+        from unittest.mock import patch
+
+        from pulse.downloaders import _ensure_dest_writable
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "staging"
+            with patch("pulse.downloaders.os.chown") as chown:
+                _ensure_dest_writable(
+                    str(dest), {"QBIT_UID": "1000", "QBIT_GID": "1000"})
+            chown.assert_called_once()
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o775)
+
+    def test_bot_process_explicit_stop_and_reload_guard(self):
+        from pulse.config import Settings
+        from pulse.web import BotProcess
+        with tempfile.TemporaryDirectory() as td:
+            bot = BotProcess(Settings(data_dir=Path(td) / "data",
+                                      library_root=Path(td) / "lib"))
+            self.assertFalse(bot.explicitly_stopped)
+            self.assertEqual(bot.stop(), "already stopped")
+            self.assertTrue(bot.explicitly_stopped)  # watchdog stands down
+            bot.reload_config()  # not running: no-op, no raise
+
 
 
 if __name__ == "__main__":

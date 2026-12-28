@@ -233,6 +233,66 @@ class JobStore:
             meta = {}
         return meta if isinstance(meta, dict) else {}
 
+    def retry_job(self, job_id: int) -> bool:
+        """Reset a failed/cancelled job to pending (panel Retry).
+
+        Clears the paused flag and stale progress so it actually
+        runs; gid/qbit_hash stay, so engines re-attach/resume when
+        the transfer still exists and re-add when it does not.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT state, meta FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if not row or row[0] not in ("failed", "cancelled"):
+                    self._db.rollback()
+                    return False
+                try:
+                    meta = json.loads(row[1]) if row[1] else {}
+                except (TypeError, json.JSONDecodeError):
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                meta.update(paused=False, progress=0, speed=0)
+                cur = self._db.execute(
+                    "UPDATE jobs SET state='pending', meta=? "
+                    "WHERE id=? AND state IN ('failed','cancelled')",
+                    (_dumps(meta), job_id),
+                )
+                self._db.commit()
+                return cur.rowcount == 1
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def clear_finished(self) -> int:
+        """Delete all done/failed/cancelled job rows."""
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM jobs "
+                "WHERE state IN ('done','failed','cancelled')")
+            self._db.commit()
+            return cur.rowcount
+
+    def prune_old(self, keep: int = 500) -> int:
+        """Keep at most ``keep`` finished rows (newest) so jobs.db
+        stays compact. Active rows are never pruned."""
+        keep = max(0, int(keep))
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM jobs "
+                "WHERE state IN ('done','failed','cancelled') "
+                "AND id NOT IN ("
+                "  SELECT id FROM jobs "
+                "  WHERE state IN ('done','failed','cancelled') "
+                "  ORDER BY id DESC LIMIT ?)",
+                (keep,),
+            )
+            self._db.commit()
+            return cur.rowcount
+
     def finalize_cancel_requests(self, exclude_ids: set[int] | None = None) -> int:
         """Finalize orphaned cancellation requests without touching active jobs."""
         ids = sorted(exclude_ids or ())
@@ -309,6 +369,7 @@ class JobStore:
                 "id": job_id, "type": kind, "state": state, "dest": dest,
                 "name": meta.get("name") or meta.get("url") or kind,
                 "gid": meta.get("gid"),
+                "qbit_hash": meta.get("qbit_hash"),
                 "progress": meta.get("progress", 0),
                 "done_bytes": meta.get("done_bytes", 0),
                 "total_bytes": meta.get("total_bytes", 0),

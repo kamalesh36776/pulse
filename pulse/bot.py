@@ -558,6 +558,10 @@ class BotService:
             finally:
                 self.active.pop(job_id, None)
                 self._cards.pop(job_id, None)
+                # Forget it so a panel Retry (failed/cancelled ->
+                # pending) is picked up by the pending poller
+                # instead of being skipped as already-known.
+                self._known_pending_ids.discard(job_id)
 
     def _cleanup_if_user_cancelled(self, ctx: JobContext, dest: str,
                                    job_id: int) -> None:
@@ -578,6 +582,14 @@ class BotService:
                               qbit=client_from_env(self.env), env=self.env)
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
+        # Zero-restart config reload: panel-saved .env (engine,
+        # Jellyfin, qBittorrent) applies from the next job without
+        # restarting the bot. Channel ids / bot token still need a
+        # restart (they are bound at startup).
+        try:
+            self.env = self.settings.env_values()
+        except Exception as exc:
+            log.warning("env reload failed, keeping old: %s", exc)
         downloader = DOWNLOADERS.get(meta.get("type", ""))
         if downloader is None:
             log.error("Job #%s has unknown type %r; marking failed",
@@ -938,6 +950,12 @@ class BotService:
     async def run(self) -> None:
         from telethon import events
 
+        try:
+            pruned = self.store.prune_old(500)
+            if pruned:
+                log.info("Pruned %s old finished job row(s)", pruned)
+        except Exception as exc:
+            log.warning("Job prune failed: %s", exc)
         recovered = self.store.recover_running()
         if recovered:
             log.info("Reset %s interrupted job(s) to pending", recovered)
@@ -1022,6 +1040,20 @@ def main() -> None:
                 loop.add_signal_handler(sig, service.request_stop)
             except NotImplementedError:
                 pass
+        # SIGHUP = reload /data/.env now (panel save_jellyfin /
+        # save_qbittorrent). Without a handler SIGHUP would kill
+        # the bot; the panel watchdog would restart it, but a
+        # clean reload keeps in-flight jobs untouched.
+        def _reload_env() -> None:
+            try:
+                service.env = service.settings.env_values()
+                log.info("Config reloaded via SIGHUP")
+            except Exception as exc:
+                log.warning("SIGHUP env reload failed: %s", exc)
+        try:
+            loop.add_signal_handler(signal.SIGHUP, _reload_env)
+        except (NotImplementedError, AttributeError):
+            pass
         await service.run()
 
     try:
