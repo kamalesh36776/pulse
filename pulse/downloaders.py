@@ -485,7 +485,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                     f"📦 `{human_size(current.total_length)}`",
                     f"📂 `{dest_name}`",
                 ]), force=True)
-                ctx.delete_later(msg, 30)
+                # Complete card stays (Kamalesh: know done vs not).
                 ctx.refresh_jellyfin()
                 return
 
@@ -572,6 +572,51 @@ def _qbit_save_path(ctx: JobContext) -> str:
         return f"{root}/{dest.name}"
 
 
+
+def _map_qbit_path(ctx: JobContext, qpath: str) -> str:
+    """Map a qBittorrent-container path to Pulse's view.
+
+    /pulse-library/... is the library (ctx.settings.library_root);
+    /downloads/... is qBittorrent's temp/completed root, mounted
+    into Pulse at QBIT_DOWNLOADS_ROOT (default /qbit-downloads).
+    TempPathEnabled put completed files in /downloads/incomplete
+    while Pulse renamed from dest and found nothing (jobs 29-31).
+    """
+    root = (ctx.env.get("QBIT_LIBRARY_ROOT") or "/pulse-library").rstrip("/")
+    dl_root = (ctx.env.get("QBIT_DOWNLOADS_ROOT")
+               or "/qbit-downloads").rstrip("/")
+    q = str(qpath or "")
+    if q == root or q.startswith(root + "/"):
+        return str(ctx.settings.library_root) + q[len(root):]
+    if q == "/downloads" or q.startswith("/downloads/"):
+        return dl_root + q[len("/downloads"):]
+    return q
+
+
+def _qbit_file_paths(ctx: JobContext, current: dict,
+                     files: list[dict]) -> list[str]:
+    """Actual on-disk paths for a completed qBittorrent torrent."""
+    candidates: list[str] = []
+    content = str(current.get("content_path") or "")
+    names = [str(f.get("name") or "") for f in files if f.get("name")]
+    if content and len(names) == 1 and \
+            Path(content).name == Path(names[0]).name:
+        candidates.append(_map_qbit_path(ctx, content))
+    for base_key in ("download_path", "save_path"):
+        base = str(current.get(base_key) or "")
+        if base:
+            candidates += [_map_qbit_path(ctx, f"{base.rstrip('/')}/{n}")
+                           for n in names]
+    if content and not names:
+        candidates.append(_map_qbit_path(ctx, content))
+    candidates += [str(Path(ctx.dest) / n) for n in names]
+    seen, out = set(), []
+    for c in candidates:
+        if c not in seen:
+            seen.add(c); out.append(c)
+    existing = [c for c in out if Path(c).exists()]
+    return existing or out
+
 async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                              infohash: str) -> None:
     """Follow a qBittorrent torrent to completion (category pulse)."""
@@ -628,15 +673,41 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
             name = str(current.get("name") or "")
             if state in ("error", "missingFiles"):
                 raise RuntimeError(f"qBittorrent reported state {state}.")
+            if state in ("moving", "checkingUP", "checkingDL",
+                         "checkingResumeData"):
+                continue  # qBittorrent still moving/checking files
             complete = progress >= 1.0 or state in (
                 "uploading", "stalledUP", "pausedUP", "forcedUP", "queuedUP")
             if complete and total:
                 files = await asyncio.to_thread(qbit.files, infohash)
-                paths = [str(Path(ctx.dest) / f["name"]) for f in files]
-                # Remove from qBittorrent first (no seeding); files stay.
+                paths = _qbit_file_paths(ctx, current, files)
+                existing = [x for x in paths if Path(x).exists()]
+                if not existing:
+                    raise RuntimeError(
+                        "qBittorrent complete but files not found at "
+                        + ", ".join(paths[:3]))
+                # rename_media_files only accepts files under dest:
+                # move temp-path completions in first.
+                staged = []
+                for x in existing:
+                    xp = Path(x)
+                    if xp.resolve().is_relative_to(Path(ctx.dest).resolve()):
+                        staged.append(x)
+                    else:
+                        target = Path(ctx.dest) / xp.name
+                        if target.exists() and target.resolve() != xp.resolve():
+                            raise RuntimeError(
+                                f"completion target already exists: {target}")
+                        shutil.move(str(xp), str(target))
+                        staged.append(str(target))
+                renamed = rename_media_files(staged, ctx.dest)
+                if not renamed:
+                    raise RuntimeError(
+                        "qBittorrent complete but rename found no media "
+                        f"in {existing[:3]}")
+                # Only now remove from qBittorrent (no seeding).
                 await asyncio.to_thread(
                     qbit.delete, infohash, delete_files=False)
-                renamed = rename_media_files(paths, ctx.dest)
                 display = renamed[0] if len(renamed) == 1 else (
                     f"{Path(name).name} ({len(renamed)} files renamed)"
                     if renamed else name)
@@ -649,7 +720,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                     f"📦 `{human_size(total)}`",
                     f"📂 `{dest_name}`",
                 ]), force=True)
-                ctx.delete_later(msg, 30)
+                # Complete card stays (Kamalesh: know done vs not).
                 ctx.refresh_jellyfin()
                 return
             if total and time.time() - last_ui >= ctx.settings.ui_secs:
@@ -904,7 +975,6 @@ async def gdrive_dl(ctx: JobContext) -> None:
             await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
                 f"📂 `{dest_name}`",
             ]), force=True)
-            ctx.delete_later(msg, 30)
             ctx.refresh_jellyfin()
         else:
             raise RuntimeError(
@@ -943,7 +1013,7 @@ async def file_dl(ctx: JobContext) -> None:
         ctx.store.set_state(ctx.job_id, "failed")
         fail_msg = await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
                                    ["Original message no longer accessible after restart."]))
-        ctx.delete_later(fail_msg, 10)
+        # Failed card stays
         return
     ctx.event = event
 
@@ -1185,8 +1255,7 @@ async def file_dl(ctx: JobContext) -> None:
         f"📄 `{md_escape(name)}`", f"📦 `{human_size(total)}`",
         f"⚡ avg `{human_size(speed)}/s`", f"📂 `{Path(ctx.dest).name}`",
     ]), force=True)
-    ctx.delete_later(msg, 30)
-    ctx.refresh_jellyfin()
+    ctx.refresh_jellyfin()  # Complete card stays
 
 
 DOWNLOADERS = {

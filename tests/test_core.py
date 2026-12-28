@@ -1995,3 +1995,134 @@ class Test261Add409Adopt(unittest.TestCase):
                 client.delete(
                     "da8bd3bae03d37c07506db8f98ce15063c4b40c1",
                     delete_files=True)
+
+
+class Test262QbitTempPathAndPersistentCards(unittest.TestCase):
+    HASH = "c" * 40
+    MAGNET = f"magnet:?xt=urn:btih:{HASH}&dn=Movie"
+
+    def _ctx(self, tmp, client, dest, deletes):
+        from pulse.downloaders import JobContext
+        store = JobStore(Path(tmp) / "jobs.db")
+        job_id = store.enqueue({"type": "magnet", "url": self.MAGNET}, str(dest))
+        store.start_pending(job_id, {"type": "magnet"})
+        async def reply(e, t): return object()
+        async def edit(m, t, force=False): pass
+        ctx = JobContext(job_id=job_id, event=None, dest=str(dest),
+            meta={"type": "magnet", "url": self.MAGNET},
+            settings=Settings(data_dir=Path(tmp), library_root=Path(tmp)),
+            store=store, aria=None, tg=None, active={job_id: {}},
+            reply=reply, edit=edit, delete_later=lambda m, d: deletes.append(d),
+            env={"TORRENT_ENGINE": "qbittorrent", "QBIT_URL": "http://q:8080",
+                 "QBIT_DOWNLOADS_ROOT": str(Path(tmp) / "qdl")}, qbit=client)
+        return ctx, store, job_id
+
+    def test_complete_in_temp_path_renamed_not_done_empty(self):
+        import asyncio
+        from pulse.downloaders import _watch_qbittorrent
+        from pulse.qbittorrent import QBittorrent
+        server = FakeQBitServer(); client = server.transport(QBittorrent("http://q:8080", "u", "p"))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"; dest.mkdir()
+            inc = Path(tmp) / "qdl" / "incomplete"; inc.mkdir(parents=True)
+            (inc / "Movie.2026.1080p.mkv").write_bytes(b"x" * 1000)
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 1)
+            server.torrents[h].update(progress=1.0, state="uploading", downloaded=1000,
+                content_path="/downloads/incomplete/Movie.2026.1080p.mkv",
+                download_path="/downloads/incomplete", save_path="/pulse-library/movies")
+            deletes = []
+            ctx, store, job_id = self._ctx(tmp, client, dest, deletes)
+            asyncio.run(_watch_qbittorrent(ctx, object(), h))
+            self.assertEqual(store.get_state(job_id), "done")
+            self.assertTrue(list(dest.rglob("Movie (2026).mkv")))
+            self.assertEqual(deletes, [])  # Complete card persistent
+            store.close()
+
+    def test_missing_files_not_done_and_torrent_kept(self):
+        import asyncio
+        from pulse.downloaders import _watch_qbittorrent
+        from pulse.qbittorrent import QBittorrent
+        server = FakeQBitServer(); client = server.transport(QBittorrent("http://q:8080", "u", "p"))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"; dest.mkdir()
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 1)
+            server.torrents[h].update(progress=1.0, state="uploading", downloaded=1000,
+                content_path="/downloads/incomplete/Movie.2026.1080p.mkv")
+            ctx, store, job_id = self._ctx(tmp, client, dest, [])
+            with self.assertRaises(RuntimeError):
+                asyncio.run(_watch_qbittorrent(ctx, object(), h))
+            self.assertNotEqual(store.get_state(job_id), "done")
+            self.assertIn(h, server.torrents)
+            store.close()
+
+    def test_moving_state_waits(self):
+        import asyncio
+        from pulse.downloaders import _watch_qbittorrent
+        from pulse.qbittorrent import QBittorrent
+        server = FakeQBitServer(); client = server.transport(QBittorrent("http://q:8080", "u", "p"))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"; dest.mkdir()
+            (dest / "Movie.2026.1080p.mkv").write_bytes(b"x" * 1000)
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 1)
+            server.torrents[h].update(progress=1.0, state="moving", downloaded=1000)
+            orig_get = client.get; calls = {"n": 0}
+            def get(hh):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    server.torrents[h]["state"] = "uploading"
+                return orig_get(hh)
+            client.get = get
+            ctx, store, job_id = self._ctx(tmp, client, dest, [])
+            asyncio.run(_watch_qbittorrent(ctx, object(), h))
+            self.assertEqual(store.get_state(job_id), "done")
+            store.close()
+
+
+class Test270PanelCard(unittest.TestCase):
+    def test_render_multiple_retry_and_persistent_final(self):
+        from pulse.panel_card import panel_text, panel_keyboard, action_keyboard
+        from pulse.format import card
+        jobs = {
+            1: {"text": card("🧲", "Torrent", 1, ["📄 `Hail Mary (2026)`", "📈 **50%** · `1 MB/s`", "🟢 **9** peers"]),
+                "name": "Hail Mary (2026)", "final": False},
+            2: {"text": card("🔁", "Retrying 2/3", 2, ["⚠️ `boom`"]),
+                "name": "Cosmic Samson (2026)", "final": False},
+            3: {"text": card("✅", "Complete", 3, ["📄 `Done (2026)`"]),
+                "name": "Done (2026)", "final": True},
+        }
+        text = panel_text(jobs)
+        self.assertIn("Hail Mary", text); self.assertIn("Retrying 2/3", text)
+        self.assertIn("Complete", text); self.assertIn("9", text)
+        kb = panel_keyboard(jobs)
+        labels = [r[0]["text"] for r in kb["inline_keyboard"]]
+        self.assertTrue(any("Hail Mary" in x for x in labels))
+        self.assertFalse(any("Done" in x for x in labels))
+        self.assertEqual(kb["inline_keyboard"][0][0]["callback_data"], "pulse:job:1")
+        act = action_keyboard(1, paused=False)
+        datas = [b["callback_data"] for r in act["inline_keyboard"] for b in r]
+        self.assertEqual(datas, ["pulse:pause:1", "pulse:cancel:1", "pulse:back:0"])
+
+    def test_callback_job_then_pause_routing(self):
+        import asyncio
+        from pulse.bot import BotService
+        svc = BotService.__new__(BotService)
+        svc.owner_id = 7; svc.channel_ids = [-100]; svc.active = {5: {"paused": False}}
+        svc._panel_jobs = {5: {"text": "x", "name": "Movie", "final": False}}
+        svc._panel_msg = None; svc._panel_action_job = None
+        svc._cards = {}; svc.queue = []
+        calls = []
+        async def fake_api(method, payload): calls.append(method); return {}
+        async def fake_render(force=False): calls.append(f"render:{svc._panel_action_job}")
+        async def fake_control(event, action, job_id, quiet=False): calls.append(f"{action}:{job_id}")
+        svc._bot_api = fake_api; svc._render_panel = fake_render; svc._control_one = fake_control
+        q = lambda data: {"id": "1", "from": {"id": 7}, "data": data,
+                          "message": {"message_id": 9, "chat": {"id": -100}, "text": "panel"}}
+        asyncio.run(svc._on_bot_callback(q("pulse:job:5")))
+        self.assertEqual(svc._panel_action_job, 5)
+        asyncio.run(svc._on_bot_callback(q("pulse:pause:5")))
+        self.assertIn("pause:5", calls)
+        # non-owner refused
+        calls.clear()
+        asyncio.run(svc._on_bot_callback({"id": "2", "from": {"id": 99},
+            "data": "pulse:cancel:5", "message": {}}))
+        self.assertNotIn("cancel:5", calls)

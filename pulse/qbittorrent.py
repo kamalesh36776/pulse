@@ -237,7 +237,7 @@ class QBittorrent:
         self._call("/torrents/add", {
             "urls": url, "category": CATEGORY, "savepath": save_path,
             "tags": f"pulse-job-{job_id}", "paused": "false",
-            "autoTMM": "false",
+            "autoTMM": "false", "useDownloadPath": "false",
         })
 
     def add_torrent_file(self, path: str | Path, save_path: str,
@@ -247,7 +247,7 @@ class QBittorrent:
         self._call("/torrents/add", {
             "category": CATEGORY, "savepath": save_path,
             "tags": f"pulse-job-{job_id}", "paused": "false",
-            "autoTMM": "false",
+            "autoTMM": "false", "useDownloadPath": "false",
         }, files={"torrents": (Path(path).name, data)})
         return torrent_infohash(data) or ""
 

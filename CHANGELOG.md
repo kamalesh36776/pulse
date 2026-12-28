@@ -6,6 +6,34 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-28
+
+### Added
+- Single Telegram panel card: one persistent message edited in
+  place listing all active downloads (name, %, speed, ETA, peers,
+  retry attempt + error inside the card — no individual
+  retry/error messages). Tap a download by name for
+  Pause/Resume, Cancel, Back (owner-only). Completed/failed
+  summary stays in the card; Complete/Failed cards no longer
+  auto-delete. Edit coalescing for Telegram rate limits, capped
+  job list, text fallback if companion buttons unavailable.
+
+### Fixed
+- qBittorrent completion with TempPathEnabled: completed files sat
+  in qBittorrent's incomplete folder while Pulse renamed from the
+  save path, found nothing, and still marked the job done (live,
+  jobs 29-31). Completion now resolves actual paths from
+  content_path/download_path/save_path, maps qBittorrent container
+  paths (/pulse-library, /downloads) into Pulse, stages temp-path
+  files into the destination, waits out moving/checking states,
+  and never marks done when files are missing or rename finds no
+  media (torrent kept, job retries). New Pulse torrents are added
+  with useDownloadPath=false so they download straight to the
+  library save path.
+- Complete and Failed Telegram cards are now persistent (no
+  auto-delete) so completed vs incomplete is visible in the
+  channel. Transient progress/error/retry cleanup unchanged.
+
 ## [2.6.1] - 2026-12-28
 
 ### Fixed

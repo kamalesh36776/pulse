@@ -61,6 +61,9 @@ services:
     volumes:
       - ./data:/data
       - ./library:/library
+      # qBittorrent downloads root (temp/completed), so Pulse can
+      # recover completions that land in its incomplete folder.
+      - ${QBIT_DOWNLOADS_HOST:-./qbit-downloads}:/qbit-downloads
     healthcheck:
       test: ["CMD", "python3", "-c",
              "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4)"]

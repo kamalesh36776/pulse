@@ -20,6 +20,7 @@ from .config import Settings, parse_channel_ids
 from .downloaders import DOWNLOADERS, JobContext, check_disk, cleanup_cancelled_job
 from .format import bar, card, eta_str, human_size, md_escape
 from .jobs import JobStore
+from .panel_card import action_keyboard, is_final, job_name, panel_keyboard, panel_text
 from .qbittorrent import client_from_env
 
 log = logging.getLogger("pulse.bot")
@@ -96,6 +97,11 @@ class BotService:
         self.bot_tg = None
         self.channel_peer = None
         self.owner_id: int | None = None
+        self._panel_jobs: dict[int, dict] = {}
+        self._panel_msg = None
+        self._panel_action_job: int | None = None
+        self._panel_last_render = 0.0
+        self._panel_render_task = None
 
     def _make_client(self) -> Any:
         from telethon import TelegramClient
@@ -117,11 +123,11 @@ class BotService:
             return None
         import re
         if text.startswith("🎛"):
-            return {"inline_keyboard": [[
-                {"text": "⏸ Pause all", "callback_data": "pulse:pause:all"},
-                {"text": "▶️ Resume all", "callback_data": "pulse:resume:all"},
-                {"text": "❌ Cancel all", "callback_data": "pulse:cancel:all"},
-            ]]}
+            if self._panel_action_job is not None:
+                jid = self._panel_action_job
+                return action_keyboard(jid, bool(
+                    self.active.get(jid, {}).get("paused")))
+            return panel_keyboard(getattr(self, "_panel_jobs", {}))
         match = re.search(r"#(\d+)", text)
         if not match or any(w in text for w in
                             ("Complete", "Failed", "Cancelled", "Skipped")):
@@ -197,6 +203,15 @@ class BotService:
             self._cards[int(target)] = (
                 _BotApiMessage(self, chat_id, message["message_id"]),
                 message.get("text") or f"#{target}")
+        if action == "job":
+            self._panel_action_job = int(target)
+            await self._render_panel(force=True)
+            return
+        if action == "back":
+            self._panel_action_job = None
+            await self._render_panel(force=True)
+            return
+        self._panel_action_job = None
         if target == "all":
             ids = list(self.active) + [item[3] for item in self.queue]
             for job_id in ids:
@@ -244,7 +259,73 @@ class BotService:
             log.debug("Card button refresh for job #%s failed: %s",
                       job_id, exc)
 
+
+    # -- single panel card -------------------------------------------
+    def _panel_update(self, job_id: int, text: str) -> None:
+        if not hasattr(self, "_panel_jobs"):
+            self._panel_jobs = {}; self._panel_msg = None
+            self._panel_action_job = None; self._panel_last_render = 0.0
+            self._panel_render_task = None
+        self._panel_jobs[job_id] = {
+            "text": text, "name": job_name(text, job_id),
+            "final": is_final(text)}
+        # keep last 12 (finals persist as summary)
+        while len(self._panel_jobs) > 12:
+            self._panel_jobs.pop(next(iter(self._panel_jobs)))
+        self._schedule_panel_render(force=is_final(text))
+
+    def _schedule_panel_render(self, force: bool = False) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if force:
+            loop.create_task(self._render_panel(force=True)); return
+        if getattr(self, "_panel_render_task", None) and \
+                not self._panel_render_task.done():
+            return
+        async def _later():
+            await asyncio.sleep(3)  # edit rate-limit coalesce
+            await self._render_panel()
+        self._panel_render_task = loop.create_task(_later())
+
+    async def _render_panel(self, force: bool = False) -> None:
+        text = panel_text(getattr(self, "_panel_jobs", {}))
+        buttons = self._buttons_for(text)
+        msg = getattr(self, "_panel_msg", None)
+        try:
+            if msg is not None:
+                await msg.edit(text, parse_mode="md", buttons=buttons)
+            elif self.bot_token:
+                sent = await self._bot_api("sendMessage", {
+                    "chat_id": self.channel_ids[0],
+                    "text": text.replace("**", "*"),
+                    "parse_mode": "Markdown", "reply_markup": buttons})
+                self._panel_msg = _BotApiMessage(
+                    self, self.channel_ids[0], sent["message_id"])
+            else:
+                self._panel_msg = await self.tg.send_message(
+                    self.channel_ids[0], text, parse_mode="md")
+            self._panel_last_render = time.time()
+        except Exception as exc:
+            log.warning("Panel card render failed (%s); text fallback", exc)
+            if msg is None:
+                try:
+                    self._panel_msg = await self.tg.send_message(
+                        self.channel_ids[0], text, parse_mode="md")
+                except Exception:
+                    pass
+
+    def _job_card_id(self, text: str):
+        import re
+        m = re.search(r"· `#(\d+)`", text or "")
+        return int(m.group(1)) if m else None
+
     async def reply(self, event: Any, text: str, retries: int = 5) -> Any:
+        jid = self._job_card_id(text)
+        if jid is not None:
+            self._panel_update(jid, text)
+            return self._panel_msg
         msg = await self._reply(event, text, retries=retries)
         self._remember_card(msg, text)
         return msg
@@ -317,6 +398,10 @@ class BotService:
                    retries: int = 5) -> None:
         from telethon.errors import FloodWaitError, MessageNotModifiedError
 
+        jid = self._job_card_id(text)
+        if jid is not None:
+            self._panel_update(jid, text)
+            return
         if msg is None:
             return
         self._remember_card(msg, text)
@@ -478,13 +563,10 @@ class BotService:
                             job_id, attempt, self.settings.max_retries, exc)
                 if attempt < self.settings.max_retries:
                     try:
-                        err_msg = await self.reply(
-                            event,
-                            f"⚠️ **Job `#{job_id}` error** "
-                            f"(attempt {attempt}/{self.settings.max_retries})\n"
-                            f"`{md_escape(exc)}`\nRetrying in 15s...",
-                        )
-                        self._delete_later(err_msg, 10)
+                        self._panel_update(job_id, card(
+                            "🔁", f"Retrying {attempt}/{self.settings.max_retries}",
+                            job_id, [f"⚠️ `{md_escape(exc)}`",
+                                     "Retrying in 15s..."]))
                         # Sleep in slices: a cancel landing here (bot
                         # task-cancel or panel cancel-requested) used
                         # to leave the partial files behind, because
@@ -506,7 +588,7 @@ class BotService:
                         f"⚠️ `{md_escape(exc)}`",
                         f"After {self.settings.max_retries} attempts.",
                     ]))
-                    self._delete_later(fail_msg, 10)
+                    # Failed card stays (Kamalesh request).
 
     # -- command handling --------------------------------------------------
     async def handle(self, event: Any) -> None:
@@ -580,6 +662,15 @@ class BotService:
                                alert=True)
             return
         await event.answer(f"{action.capitalize()}…")
+        if action == "job":
+            self._panel_action_job = int(target)
+            await self._render_panel(force=True)
+            return
+        if action == "back":
+            self._panel_action_job = None
+            await self._render_panel(force=True)
+            return
+        self._panel_action_job = None
         if target == "all":
             ids = list(self.active) + [item[3] for item in self.queue]
             for job_id in ids:
@@ -625,6 +716,15 @@ class BotService:
             replied_id = await self._replied_job_id(event)
             if replied_id is not None:
                 target = str(replied_id)
+        if action == "job":
+            self._panel_action_job = int(target)
+            await self._render_panel(force=True)
+            return
+        if action == "back":
+            self._panel_action_job = None
+            await self._render_panel(force=True)
+            return
+        self._panel_action_job = None
         if target == "all":
             ids = list(self.active) + [item[3] for item in self.queue]
             if not ids:
