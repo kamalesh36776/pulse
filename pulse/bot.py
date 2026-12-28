@@ -563,7 +563,7 @@ class BotService:
                 # instead of being skipped as already-known.
                 self._known_pending_ids.discard(job_id)
 
-    def _cleanup_if_user_cancelled(self, ctx: JobContext, dest: str,
+    async def _cleanup_if_user_cancelled(self, ctx: JobContext, dest: str,
                                    job_id: int) -> None:
         """Delete partials for an explicit user cancel, at any stage.
 
@@ -578,8 +578,9 @@ class BotService:
         for key in ("gid", "files", "qbit_hash"):  # ctx may hold newest ids
             if ctx.meta.get(key):
                 merged[key] = ctx.meta[key]
-        cleanup_cancelled_job(getattr(self, "aria", None), dest, merged,
-                              qbit=client_from_env(self.env), env=self.env)
+        await asyncio.to_thread(
+            cleanup_cancelled_job, getattr(self, "aria", None), dest,
+            merged, qbit=client_from_env(self.env), env=self.env)
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
         # Zero-restart config reload: panel-saved .env (engine,
@@ -616,12 +617,12 @@ class BotService:
                     # Leave it recoverable: restart re-queues pending jobs.
                     self.store.set_state(job_id, "pending")
                 else:
-                    self._cleanup_if_user_cancelled(ctx, dest, job_id)
+                    await self._cleanup_if_user_cancelled(ctx, dest, job_id)
                     self.store.set_state(job_id, "cancelled")
                 raise
             except Exception as exc:
                 if ctx.cancelled():
-                    self._cleanup_if_user_cancelled(ctx, dest, job_id)
+                    await self._cleanup_if_user_cancelled(ctx, dest, job_id)
                     self.store.set_state(job_id, "cancelled")
                     raise asyncio.CancelledError() from exc
                 log.warning("Job #%s attempt %s/%s: %s",
@@ -644,12 +645,12 @@ class BotService:
                         if self._stopping and not ctx.user_cancelled():
                             self.store.set_state(job_id, "pending")
                         else:
-                            self._cleanup_if_user_cancelled(ctx, dest, job_id)
+                            await self._cleanup_if_user_cancelled(ctx, dest, job_id)
                             self.store.set_state(job_id, "cancelled")
                         raise
                 else:
                     self.store.set_state(job_id, "failed")
-                    fail_msg = await self.reply(event, card("❌", "Failed", job_id, [
+                    await self.reply(event, card("❌", "Failed", job_id, [
                         f"⚠️ `{md_escape(exc)}`",
                         f"After {self.settings.max_retries} attempts.",
                     ]))
@@ -877,8 +878,10 @@ class BotService:
                     meta["gid"] = info["gid"]
                 if info.get("qbit_hash"):
                     meta["qbit_hash"] = info["qbit_hash"]
-                cleanup_cancelled_job(getattr(self, "aria", None), job["dest"], meta,
-                                  qbit=client_from_env(self.env), env=self.env)
+                await asyncio.to_thread(
+                    cleanup_cancelled_job, getattr(self, "aria", None),
+                    job["dest"], meta,
+                    qbit=client_from_env(self.env), env=self.env)
             self.store.set_state(target, "cancelled")
             if not quiet:
                 self._delete_later(await self.reply(

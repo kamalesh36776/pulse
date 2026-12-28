@@ -2528,6 +2528,63 @@ class Test280UpgradePack(unittest.TestCase):
             self.assertTrue(bot.explicitly_stopped)  # watchdog stands down
             bot.reload_config()  # not running: no-op, no raise
 
+class Test281ReviewerFixes(unittest.TestCase):
+    def _ctx(self, tmp, job_id=9):
+        return Test273Staging()._ctx(tmp, job_id)
+
+    def test_finalize_collision_increments_past_two(self):
+        import tempfile
+        from pulse.downloaders import finalize_to_library
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            folder = dest / "Hail Mary (2026)"; folder.mkdir(parents=True)
+            (folder / "Hail Mary (2026).mkv").write_bytes(b"a")
+            (folder / "Hail Mary (2026) (2).mkv").write_bytes(b"b")
+            staging = ctx.ensure_staging()
+            ugly = staging / "Hail Mary (2026).mkv"; ugly.write_bytes(b"c")
+            finalize_to_library(ctx, [str(ugly)])
+            self.assertEqual((folder / "Hail Mary (2026) (2).mkv").read_bytes(), b"b")
+            self.assertEqual((folder / "Hail Mary (2026) (3).mkv").read_bytes(), b"c")
+
+    def test_finalize_preserves_subs_subpath_for_rescue(self):
+        import tempfile
+        from pulse.downloaders import finalize_to_library
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            temp = pathlib.Path(tmp) / "incomplete" / "rel"
+            (temp / "Subs").mkdir(parents=True)
+            movie = temp / "Hail Mary (2026).mkv"; movie.write_bytes(b"x")
+            sub = temp / "Subs" / "2_English.srt"; sub.write_text("hi")
+            sub2 = temp / "Subs" / "3_English.srt"; sub2.write_text("sdh")
+            finalize_to_library(ctx, [str(movie), str(sub), str(sub2)])
+            out = dest / "Hail Mary (2026)"
+            self.assertTrue((out / "Hail Mary (2026).English.srt").exists())
+            self.assertTrue((out / "Hail Mary (2026).English.3.srt").exists()
+                            or (out / "Hail Mary (2026).English.2.srt").exists())
+
+    def test_env_keys_include_stall_and_qbit_ids(self):
+        from pulse.config import ENV_KEYS
+        for k in ("STALL_TIMEOUT_MINS", "QBIT_UID", "QBIT_GID"):
+            self.assertIn(k, ENV_KEYS)
+
+    def test_bot_process_running_closes_log_handle(self):
+        import tempfile
+        from pulse.config import Settings
+        from pulse.web import BotProcess
+        with tempfile.TemporaryDirectory() as td:
+            bot = BotProcess(Settings(data_dir=pathlib.Path(td) / "d",
+                                      library_root=pathlib.Path(td) / "l"))
+            handle = open(pathlib.Path(td) / "x.log", "ab")
+            bot._log_handle = handle
+            self.assertFalse(bot.running())
+            self.assertTrue(handle.closed)
+            self.assertIsNone(bot._log_handle)
+
+    def test_app_js_renders_qbit_and_clears_secrets(self):
+        js = pathlib.Path("static/app.js").read_text()
+        self.assertIn("s.qbit", js)
+        self.assertIn('$("#jfKey").value = ""', js)
+        self.assertIn('$("#tgHash").value = ""', js)
 
 
 if __name__ == "__main__":

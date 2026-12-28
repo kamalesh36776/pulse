@@ -177,8 +177,11 @@ function render(s) {
   const jf = s.jellyfin || {};
   const activeJobs = (s.jobs || []).filter(j => j.state === "running" || j.state === "pending");
   const ariaGids = new Set((s.aria || []).map(d => d.gid));
-  const nonAriaJobs = activeJobs.filter(j => !j.gid || !ariaGids.has(j.gid));
-  const activeCount = nonAriaJobs.length + (s.aria||[]).length;
+  const qbitHashes = new Set((s.qbit || []).map(q => q.hash));
+  const nonAriaJobs = activeJobs.filter(j =>
+    (!j.gid || !ariaGids.has(j.gid)) &&
+    (!j.qbit_hash || !qbitHashes.has(j.qbit_hash)));
+  const activeCount = nonAriaJobs.length + (s.aria||[]).length + (s.qbit||[]).length;
   $("#stats").innerHTML = [
     ["🤖", "Bot", s.bot ? "Running" : "Stopped", s.bot ? "Watching your channels" : "Start it from the top bar", s.bot ? "ok" : "bad"],
     ["✈️", "Telegram", s.telegram_session ? "Session saved" : "Login needed", s.telegram_session ? "Signed in and ready" : "Finish setup to download", s.telegram_session ? "ok" : "warn"],
@@ -197,19 +200,23 @@ function render(s) {
   }
   const live = (s.aria || []).filter(d => d.status === "active" || d.status === "waiting" || d.status === "paused");
   const ovLive = $("#ovLiveCount");
-  if (ovLive) ovLive.textContent = `${live.length + nonAriaJobs.length} active`;
+  if (ovLive) ovLive.textContent = `${live.length + (s.qbit||[]).length + nonAriaJobs.length} active`;
   const liveRows = live.map(d =>
     rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s · ${d.peers||0} peers · ${Math.round(Number(d.progress)||0)}%`, d.progress,
       `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
        <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
        <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`))
+    .concat((s.qbit || []).map(q =>
+      rowHtml(q.name || q.hash, `${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers · ${Math.round(Number(q.progress)||0)}%`, q.progress, "")))
     .concat(nonAriaJobs.map(j =>
       rowHtml(`#${j.id} · ${j.name}`, `${j.type} · ${j.state} · ${bytes(j.done_bytes)} / ${bytes(j.total_bytes)} · ${bytes(j.speed)}/s`, j.progress,
         `<button data-job="${j.id}">Cancel</button>`)));
   $("#liveList").innerHTML = liveRows.length ? liveRows.join("")
     : `<div class="empty"><strong>Nothing moving yet</strong>Send a file or magnet in Telegram, or queue a link under Downloads.</div>`;
 
-  $("#ariaList").innerHTML = (s.aria || []).length ? s.aria.map(d =>
+  $("#ariaList").innerHTML = ((s.aria || []).length || (s.qbit || []).length) ? (s.qbit || []).map(q =>
+    rowHtml(q.name || q.hash, `qBittorrent · ${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers`, q.progress, "")
+  ).join("") + (s.aria || []).map(d =>
     rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s`, d.progress,
       `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
        <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
@@ -258,7 +265,7 @@ function bind() {
       const d = await api("/api/tg/send-code", { method: "POST", body: form({
         api_id: $("#tgId").value, api_hash: $("#tgHash").value, phone: $("#tgPhone").value
       })});
-      toast(d.detail || "Code sent");
+      toast(d.detail || "Code sent"); $("#tgHash").value = "";
     } catch(e){ toast(e.message,true); }
   };
   const btBtn = $("#botTokenBtn");
@@ -296,7 +303,7 @@ function bind() {
   $("#saveJfBtn").onclick = async () => {
     try {
       const d = await api("/api/jellyfin", { method: "POST", body: form({ url: $("#jfUrl").value, key: $("#jfKey").value })});
-      toast(d.detail || "Saved", !d.ok);
+      toast(d.detail || "Saved", !d.ok); $("#jfKey").value = "";
     } catch(e){ toast(e.message,true); }
   };
 

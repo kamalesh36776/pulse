@@ -31,12 +31,12 @@ from . import jellyfin as jellyfin_mod
 from .aria2_client import Aria2
 from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
 from .commands import classify_url
-from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
+from .config import (LIBRARY_FOLDERS, Settings,
                      load_panel_settings, rotate_log, secure_permissions)
 from .downloaders import cleanup_cancelled_job
 from .jobs import JobStore
 from .netguard import ip_allowed
-from .qbittorrent import QBittorrent, client_from_env
+from .qbittorrent import client_from_env
 from .smb import SmbManager, sanitise_name
 from .updates import check_for_update
 
@@ -70,6 +70,12 @@ class BotProcess:
         if self._proc is not None and self._proc.poll() is None:
             return True
         self._proc = None
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            except OSError:
+                pass
+            self._log_handle = None
         return False
 
     def start(self) -> str:
@@ -961,8 +967,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not target.is_dir():
             return JSONResponse({"ok": False, "error": "not a folder"}, status_code=404)
         entries = []
-        for child in sorted(target.iterdir(),
-                            key=lambda c: (not c.is_dir(), c.name.lower()))[:500]:
+        for child in sorted(
+                (c for c in target.iterdir()
+                 if not c.name.startswith(".")),
+                key=lambda c: (not c.is_dir(), c.name.lower()))[:500]:
             try:
                 st = child.stat()
             except OSError:

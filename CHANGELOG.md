@@ -4,6 +4,23 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-29
+
+### Fixed
+- Reviewer pass on 2.8.0 (6 bugs + polish): Telegram file stranded
+  in staging after a crash now finalizes into the library instead
+  of being marked done and abandoned; duplicate-in-library skip
+  checks dest again. Finalize collisions increment (2) -> (3)
+  with truncation instead of overwriting; qBittorrent temp-path
+  Subs/ subfolders are preserved so subtitle rescue finds them,
+  and same-language Subs get an index fallback instead of being
+  left behind. STALL_TIMEOUT_MINS/QBIT_UID/QBIT_GID are honoured
+  from compose/host env. Bot log handle no longer leaks an FD per
+  watchdog restart. Panel renders live qBittorrent transfers
+  (Overview + Downloads, de-duplicated against jobs); Library
+  Browser hides .pulse-staging. Secret inputs clear after save,
+  remaining sync refresh/cleanup moved off the event loop.
+
 ## [2.8.0] - 2026-12-29
 
 ### Added

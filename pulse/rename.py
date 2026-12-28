@@ -269,6 +269,10 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
                 suffix = f".{lang}" if lang else f".sub{idx}"
                 sub_target = target.with_name(truncate_filename(
                     target.stem + suffix + sub.suffix.lower()))
+                if sub_target.exists() and lang:
+                    sub_target = target.with_name(truncate_filename(
+                        target.stem + f".{lang}.{idx}"
+                        + sub.suffix.lower()))
                 if not sub_target.exists():
                     sub.rename(sub_target)
             try:

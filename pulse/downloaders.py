@@ -436,6 +436,17 @@ def finalize_to_library(ctx: JobContext, paths: list,
     """
     staging = ctx.ensure_staging()
     dest = Path(ctx.dest)
+
+    def collision_free(dst: Path) -> Path:
+        if not dst.exists():
+            return dst
+        index = 2
+        while True:
+            cand = dst.with_name(truncate_filename(
+                f"{dst.stem} ({index}){dst.suffix}"))
+            if not cand.exists():
+                return cand
+            index += 1
     dest.mkdir(parents=True, exist_ok=True)
     staged: list[str] = []
     for item in paths or []:
@@ -445,13 +456,18 @@ def finalize_to_library(ctx: JobContext, paths: list,
         if path.resolve().is_relative_to(staging.resolve()):
             staged.append(str(path))
         else:
-            target = staging / path.name
+            # Preserve relative subpath (e.g. Subs/English.srt from
+            # qBittorrent temp root) so rescue_subs can find it:
+            # strip only the common download-root prefix.
+            rel = Path(path.name)
+            for marker in ("Subs", "Subtitles", "subs", "subtitles"):
+                if marker in path.parts:
+                    rel = Path(*path.parts[path.parts.index(marker):])
+                    break
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists() and target.resolve() != path.resolve():
-                base, ext = target.stem, target.suffix
-                index = 2
-                while target.with_name(f"{base} ({index}){ext}").exists():
-                    index += 1
-                target = target.with_name(f"{base} ({index}){ext}")
+                target = collision_free(target)
             shutil.move(str(path), str(target))
             staged.append(str(target))
     renamed = rename_media_files(staged, str(staging))
@@ -460,7 +476,8 @@ def finalize_to_library(ctx: JobContext, paths: list,
             for item in staged:
                 src = Path(item)
                 if src.exists():
-                    shutil.move(str(src), str(dest / src.name))
+                    shutil.move(str(src),
+                                str(collision_free(dest / src.name)))
             shutil.rmtree(staging, ignore_errors=True)
         return []
     # Move each renamed item's top-level folder (Movie (2024)/,
@@ -483,12 +500,10 @@ def finalize_to_library(ctx: JobContext, paths: list,
                 if src.is_file():
                     dst = target / src.relative_to(top)
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    if dst.exists():
-                        dst = dst.with_name(
-                            f"{dst.stem} (2){dst.suffix}")
+                    dst = collision_free(dst)
                     shutil.move(str(src), str(dst))
         else:
-            shutil.move(str(top), str(dest / f"{top.stem} (2){top.suffix}"))
+            shutil.move(str(top), str(collision_free(dest / top.name)))
     shutil.rmtree(staging, ignore_errors=True)
     return renamed
 
@@ -1225,7 +1240,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
             await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
                 f"📂 `{dest_name}`",
             ]), force=True)
-            ctx.refresh_jellyfin()
+            await asyncio.to_thread(ctx.refresh_jellyfin)
         else:
             raise RuntimeError(
                 "gdown exited with non-zero — check link/permissions or add cookies."
@@ -1261,7 +1276,7 @@ async def file_dl(ctx: JobContext) -> None:
     event = await _recover_event(ctx)
     if event is None or not getattr(event, "document", None):
         ctx.store.set_state(ctx.job_id, "failed")
-        fail_msg = await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
+        await ctx.reply(None, card("❌", "Recovery Failed", ctx.job_id,
                                    ["Original message no longer accessible after restart."]))
         # Failed card stays
         return
@@ -1291,13 +1306,33 @@ async def file_dl(ctx: JobContext) -> None:
     ctx.store.patch_meta(ctx.job_id, name=name)
 
     if final.exists() and total and final.stat().st_size == total:
+        # Crash after os.replace(part, final) but before finalize:
+        # the complete file is stranded in staging — finalize it
+        # into the library instead of marking done and abandoning it.
+        renamed = await asyncio.to_thread(
+            finalize_to_library, ctx, [str(final)])
+        ctx.store.patch_meta(ctx.job_id, name=renamed[0] if renamed else name,
+                             progress=100, done_bytes=total,
+                             total_bytes=total, speed=0)
         ctx.store.set_state(ctx.job_id, "done")
         skip_msg = await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
-            f"📄 `{md_escape(name)}`", "File already exists with correct size.",
+            f"📄 `{md_escape(name)}`", "File already downloaded; moved to library.",
         ]))
         ctx.delete_later(skip_msg, 10)
-        ctx.refresh_jellyfin()
+        await asyncio.to_thread(ctx.refresh_jellyfin)
         return
+    # Duplicate already in library dest (bare or Movie (Year)/)?
+    for existing in (Path(ctx.dest) / name,
+                     Path(ctx.dest) / Path(name).stem / name):
+        if total and existing.is_file() \
+                and existing.stat().st_size == total:
+            ctx.store.set_state(ctx.job_id, "done")
+            skip_msg = await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
+                f"📄 `{md_escape(name)}`",
+                "File already exists in library with correct size.",
+            ]))
+            ctx.delete_later(skip_msg, 10)
+            return
 
     # Parallel segmented download with a chunk bitmap sidecar, so
     # resume works even though segments finish out of order. Legacy
@@ -1527,7 +1562,7 @@ async def file_dl(ctx: JobContext) -> None:
         f"📄 `{md_escape(name)}`", f"📦 `{human_size(total)}`",
         f"⚡ avg `{human_size(speed)}/s`", f"📂 `{Path(ctx.dest).name}`",
     ]), force=True)
-    ctx.refresh_jellyfin()  # Complete card stays
+    await asyncio.to_thread(ctx.refresh_jellyfin)  # Complete card stays
 
 
 DOWNLOADERS = {

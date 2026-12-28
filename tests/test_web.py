@@ -459,6 +459,13 @@ class Test280Panel(unittest.TestCase):
         self.assertIn("qbit", state)
         self.assertEqual(state["qbit"], [])  # unconfigured -> empty
 
+    def test_library_browse_hides_dot_staging(self):
+        (self.settings.library_root / ".pulse-staging").mkdir(exist_ok=True)
+        (self.settings.library_root / "movies").mkdir(exist_ok=True)
+        names = [e["name"] for e in
+                 self.client.get("/api/library").json()["entries"]]
+        self.assertNotIn(".pulse-staging", names)
+        self.assertIn("movies", names)
 
 
 if __name__ == "__main__":
