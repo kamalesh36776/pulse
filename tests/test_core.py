@@ -1591,3 +1591,27 @@ class Test251AuditFixes(unittest.TestCase):
             item = _clean_item({**base, "ImageTags": tags})
             self.assertIsNotNone(item)
             self.assertFalse(item["has_poster"])
+
+
+class Test253PosixPathMeta(unittest.TestCase):
+    """aria2p file .path values are PosixPath; patch_meta(files=...)
+    crashed live magnet jobs with a JSON TypeError (2026-12-28)."""
+
+    def test_patch_meta_accepts_path_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "jobs.db")
+            job_id = store.enqueue({"type": "magnet", "url": "magnet:?x"}, tmp)
+            store.patch_meta(job_id, files=[Path(tmp) / "Movie.mkv"],
+                             progress=12.5)
+            meta = store.get(job_id)["meta"]
+            self.assertEqual(meta["files"], [str(Path(tmp) / "Movie.mkv")])
+            self.assertEqual(meta["progress"], 12.5)
+            store.close()
+
+    def test_other_types_still_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "jobs.db")
+            job_id = store.enqueue({"type": "magnet", "url": "magnet:?x"}, tmp)
+            with self.assertRaises(TypeError):
+                store.patch_meta(job_id, files=[object()])
+            store.close()

@@ -6,6 +6,17 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-28
+
+### Fixed
+- Magnet/torrent jobs no longer crash on the first progress
+  update with "Object of type PosixPath is not JSON
+  serializable": aria2 file paths are converted to strings at
+  collection, and the job store stringifies path-like meta
+  values as defense in depth (other types still raise).
+
+98 tests pass (2 new regression tests).
+
 ## [2.5.2] - 2026-12-28
 
 ### Fixed

@@ -14,6 +14,7 @@ On startup, ``running`` jobs are reset to ``pending`` and re-queued
 from __future__ import annotations
 
 import json
+import os
 import logging
 import sqlite3
 import threading
@@ -25,6 +26,19 @@ log = logging.getLogger(__name__)
 ACTIVE_STATES = ("pending", "running", "cancel-requested")
 
 
+def _json_default(value: Any) -> str:
+    """Stringify path-like values (aria2p returns PosixPath file paths,
+    which crashed progress patch_meta with a JSON TypeError and failed
+    live magnet jobs). Other types still raise, so real bugs surface."""
+    if isinstance(value, (os.PathLike, Path)):
+        return os.fspath(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _dumps(obj: Any, **kw: Any) -> str:
+    return json.dumps(obj, default=_json_default, **kw)
+
+
 def job_identity(meta: dict[str, Any]) -> str:
     """Stable identity so the same magnet/url/file isn't queued twice."""
     kind = meta.get("type")
@@ -32,7 +46,7 @@ def job_identity(meta: dict[str, Any]) -> str:
         return f"{kind}:{meta.get('chat_id')}:{meta.get('msg_id')}"
     if kind in ("magnet", "http", "gdrive"):
         return f"{kind}:{meta.get('url')}"
-    return json.dumps(meta, sort_keys=True)
+    return _dumps(meta, sort_keys=True)
 
 
 class JobStore:
@@ -100,7 +114,7 @@ class JobStore:
                         return None
                 cur = self._db.execute(
                     "INSERT INTO jobs(type,state,dest,meta) VALUES(?,?,?,?)",
-                    (meta["type"], "pending", dest, json.dumps(meta, sort_keys=True)),
+                    (meta["type"], "pending", dest, _dumps(meta, sort_keys=True)),
                 )
                 self._db.commit()
                 return int(cur.lastrowid)
@@ -138,7 +152,7 @@ class JobStore:
                 cur = self._db.execute(
                     "UPDATE jobs SET state='running', meta=? "
                     "WHERE id=? AND state='pending'",
-                    (json.dumps(merged), job_id),
+                    (_dumps(merged), job_id),
                 )
                 self._db.commit()
                 return cur.rowcount == 1
@@ -151,7 +165,7 @@ class JobStore:
             if meta is not None:
                 self._db.execute(
                     "UPDATE jobs SET state=?, meta=? WHERE id=?",
-                    (state, json.dumps(meta), job_id),
+                    (state, _dumps(meta), job_id),
                 )
             else:
                 self._db.execute(
@@ -185,7 +199,7 @@ class JobStore:
                 meta.update(fields)
                 self._db.execute(
                     "UPDATE jobs SET meta=? WHERE id=?",
-                    (json.dumps(meta), job_id),
+                    (_dumps(meta), job_id),
                 )
                 self._db.commit()
                 return meta

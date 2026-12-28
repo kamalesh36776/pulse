@@ -255,7 +255,7 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict) -> int:
     if gid and aria is not None:
         paths = []
         try:
-            paths = [f.path for f in aria.get(gid).files]
+            paths = [str(f.path) for f in aria.get(gid).files]
         except Exception:
             paths = list(meta.get("files") or [])
         try:
@@ -290,7 +290,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
     # object itself: a GID removed externally before the first poll
     # must not strand its partial files.
     try:
-        known_paths: list[str] = [f.path for f in download.files]
+        known_paths: list[str] = [str(f.path) for f in download.files]
     except Exception:
         known_paths = []
     if known_paths:
@@ -356,7 +356,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
             # Magnet metadata completes first under its own GID, followed by
             # the real download GID. Follow it and persist for restart resume.
             try:
-                paths_now = [f.path for f in current.files]
+                paths_now = [str(f.path) for f in current.files]
                 if paths_now:
                     known_paths = paths_now
                     ctx.meta["files"] = paths_now
@@ -388,7 +388,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                 # Rename + Jellyfin-organise for every aria2 type
                 # (magnet, torrent, HTTP, Drive), not just torrents.
                 try:
-                    paths = [f.path for f in current.files]
+                    paths = [str(f.path) for f in current.files]
                 except Exception as exc:
                     log.warning("Could not read download file list: %s", exc)
                     paths = []
