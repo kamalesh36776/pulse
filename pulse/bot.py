@@ -101,9 +101,9 @@ class BotService:
         # buttons, a bot account can. When TG_BOT_TOKEN is set, cards are
         # posted by the bot with ⏸/▶️/❌ buttons; otherwise text controls.
         self.bot_token = (self.env.get("TG_BOT_TOKEN") or "").strip()
-        self.bot_tg = None
-        self.channel_peer = None
         self.owner_id: int | None = None
+        self._panel_lock = asyncio.Lock()
+        self._bot_poll_task: asyncio.Task | None = None
         self._panel_jobs: dict[int, dict] = {}
         self._panel_msg = None
         self._panel_action_job: int | None = None
@@ -212,12 +212,20 @@ class BotService:
         # Seed the card registry from the tapped message itself, so
         # the button flip works even after a bot restart.
         message = query.get("message") or {}
-        if target != "all" and message.get("message_id"):
+        if message.get("message_id"):
             chat_id = (message.get("chat") or {}).get("id",
                                                       self.channel_ids[0])
-            self._cards[int(target)] = (
-                _BotApiMessage(self, chat_id, message["message_id"]),
-                message.get("text") or f"#{target}")
+            msg_handle = _BotApiMessage(self, chat_id,
+                                        message["message_id"])
+            # After a restart _panel_msg is unknown; the tapped
+            # panel card IS the panel card — adopt it instead of
+            # posting a second one.
+            if getattr(self, "_panel_msg", None) is None and \
+                    (message.get("text") or "").startswith("🎛"):
+                self._panel_msg = msg_handle
+            if target.isdigit():
+                self._cards[int(target)] = (
+                    msg_handle, message.get("text") or f"#{target}")
         if action == "job":
             self._panel_action_job = int(target)
             await self._render_panel(force=True)
@@ -281,13 +289,17 @@ class BotService:
             self._panel_jobs = {}; self._panel_msg = None
             self._panel_action_job = None; self._panel_last_render = 0.0
             self._panel_render_task = None
+            self._panel_lock = asyncio.Lock()
+        final = is_final(text)
         self._panel_jobs[job_id] = {
             "text": text, "name": job_name(text, job_id),
-            "final": is_final(text)}
+            "final": final}
+        if final and self._panel_action_job == job_id:
+            self._panel_action_job = None
         # keep last 12 (finals persist as summary)
         while len(self._panel_jobs) > 12:
             self._panel_jobs.pop(next(iter(self._panel_jobs)))
-        self._schedule_panel_render(force=is_final(text))
+        self._schedule_panel_render(force=final)
 
     def _schedule_panel_render(self, force: bool = False) -> None:
         try:
@@ -305,32 +317,53 @@ class BotService:
         self._panel_render_task = loop.create_task(_later())
 
     async def _render_panel(self, force: bool = False) -> None:
-        text = panel_text(getattr(self, "_panel_jobs", {}))
-        buttons = self._buttons_for(text)
-        msg = getattr(self, "_panel_msg", None)
-        try:
-            if msg is not None:
-                await msg.edit(text, parse_mode="md", buttons=buttons)
-            elif self.bot_token:
-                payload = {"chat_id": self.channel_ids[0],
-                           "text": _plain(text)}
-                if buttons:
-                    payload["reply_markup"] = buttons
-                sent = await self._bot_api("sendMessage", payload)
-                self._panel_msg = _BotApiMessage(
-                    self, self.channel_ids[0], sent["message_id"])
-            else:
-                self._panel_msg = await self.tg.send_message(
-                    self.channel_ids[0], text, parse_mode="md")
-            self._panel_last_render = time.time()
-        except Exception as exc:
-            log.warning("Panel card render failed (%s); text fallback", exc)
-            if msg is None:
-                try:
-                    self._panel_msg = await self.tg.send_message(
-                        self.channel_ids[0], text, parse_mode="md")
-                except Exception:
-                    pass
+        # Serialised: concurrent renders (progress + button tap)
+        # could double-post the panel card or edit out of order.
+        if not hasattr(self, "_panel_lock"):
+            self._panel_lock = asyncio.Lock()
+        async with self._panel_lock:
+            text = panel_text(getattr(self, "_panel_jobs", {}))
+            buttons = self._buttons_for(text)
+            msg = getattr(self, "_panel_msg", None)
+            try:
+                if msg is not None:
+                    await msg.edit(text, parse_mode="md", buttons=buttons)
+                else:
+                    await self._post_panel(text, buttons)
+                self._panel_last_render = time.time()
+            except Exception as exc:
+                err = str(exc).lower()
+                if "message is not modified" in err:
+                    return
+                if msg is not None and "message to edit not found" in err:
+                    # Panel card deleted in Telegram: post a fresh
+                    # one instead of failing every render forever.
+                    self._panel_msg = None
+                    try:
+                        await self._post_panel(text, buttons)
+                        self._panel_last_render = time.time()
+                    except Exception:
+                        pass
+                    return
+                log.warning("Panel card render failed (%s); text fallback", exc)
+                if msg is None:
+                    try:
+                        self._panel_msg = await self.tg.send_message(
+                            self.channel_ids[0], text, parse_mode="md")
+                    except Exception:
+                        pass
+
+    async def _post_panel(self, text: str, buttons: Any) -> None:
+        if self.bot_token:
+            payload = {"chat_id": self.channel_ids[0], "text": _plain(text)}
+            if buttons:
+                payload["reply_markup"] = buttons
+            sent = await self._bot_api("sendMessage", payload)
+            self._panel_msg = _BotApiMessage(
+                self, self.channel_ids[0], sent["message_id"])
+        else:
+            self._panel_msg = await self.tg.send_message(
+                self.channel_ids[0], text, parse_mode="md")
 
     def _job_card_id(self, text: str):
         import re
@@ -353,8 +386,10 @@ class BotService:
             try:
                 if self.bot_token:
                     try:
+                        chat_id = getattr(event, "chat_id", None) \
+                            or self.channel_ids[0]
                         payload = {
-                            "chat_id": self.channel_ids[0],
+                            "chat_id": chat_id,
                             "text": _plain(text),
                             "reply_to_message_id": getattr(event, "id", None),
                         }
@@ -363,7 +398,7 @@ class BotService:
                             payload["reply_markup"] = btns
                         sent = await self._bot_api("sendMessage", payload)
                         return _BotApiMessage(
-                            self, self.channel_ids[0], sent["message_id"])
+                            self, chat_id, sent["message_id"])
                     except Exception as exc:
                         log.warning("Bot companion cannot post (%s); "
                                     "is it added as channel admin? "
@@ -387,8 +422,8 @@ class BotService:
     def _delete_later(self, msg: Any, delay: float = 10.0) -> None:
         """Auto-delete transient cards; panel cleanup timings override
         the 30s complete / 10s transient defaults."""
-        if msg is None:
-            return
+        if msg is None or msg is getattr(self, "_panel_msg", None):
+            return  # never auto-delete the shared panel card
         try:
             from .config import load_panel_settings
             ps = load_panel_settings(self.settings.data_dir)
@@ -667,35 +702,6 @@ class BotService:
                                else "⚠️ Already in queue.")
         self._delete_later(dup, 10 if not queued else 15)
 
-    async def _on_callback(self, event: Any) -> None:
-        """Inline-button taps from the BotFather companion (owner only)."""
-        try:
-            data = (event.data or b"").decode()
-            _prefix, action, target = data.split(":", 2)
-        except (ValueError, UnicodeDecodeError):
-            await event.answer("Unknown button.", alert=True)
-            return
-        if self.owner_id is not None and event.sender_id != self.owner_id:
-            await event.answer("Only the owner can control downloads.",
-                               alert=True)
-            return
-        await event.answer(f"{action.capitalize()}…")
-        if action == "job":
-            self._panel_action_job = int(target)
-            await self._render_panel(force=True)
-            return
-        if action == "back":
-            self._panel_action_job = None
-            await self._render_panel(force=True)
-            return
-        self._panel_action_job = None
-        if target == "all":
-            ids = list(self.active) + [item[3] for item in self.queue]
-            for job_id in ids:
-                await self._control_one(event, action, job_id, quiet=True)
-            return
-        await self._control_one(event, action, int(target), quiet=True)
-
     def _menu_text(self) -> str:
         lines = [
             "🎛 **Pulse Menu**",
@@ -793,20 +799,18 @@ class BotService:
             try:
                 client = client_from_env(self.env)
                 if client is not None:
-                    if action == "pause":
-                        client.pause(qbit_hash)
-                    else:
-                        client.resume(qbit_hash)
+                    await asyncio.to_thread(
+                        client.pause if action == "pause"
+                        else client.resume, qbit_hash)
             except Exception as exc:
                 log.warning("%s job #%s via qBittorrent failed: %s",
                             action, job_id, exc)
         gid = info.get("gid")
         if gid:
             try:
-                if action == "pause":
-                    self.aria.pause(gid)
-                else:
-                    self.aria.resume(gid)
+                await asyncio.to_thread(
+                    self.aria.pause if action == "pause"
+                    else self.aria.resume, gid)
             except Exception as exc:
                 log.warning("%s job #%s via aria2 failed: %s", action, job_id, exc)
         process = info.get("process")
@@ -944,7 +948,7 @@ class BotService:
         if self.bot_token:
             try:
                 me_bot = await self._bot_api("getMe", {})
-                asyncio.create_task(self._bot_poll())
+                self._bot_poll_task = asyncio.create_task(self._bot_poll())
                 log.info("BotFather companion @%s running; inline buttons on",
                          me_bot.get("username"))
             except Exception as exc:
@@ -979,6 +983,10 @@ class BotService:
             await self.tg.run_until_disconnected()
         finally:
             self._stopping = True
+            if getattr(self, "_bot_poll_task", None) is not None:
+                self._bot_poll_task.cancel()
+                await asyncio.gather(self._bot_poll_task,
+                                     return_exceptions=True)
             self._queue_event.set()
             for worker in workers:
                 worker.cancel()

@@ -130,17 +130,14 @@ function renderChatList() {
       <small>${esc(d.id)}</small>
     </label>`).join("") : `<div class="empty">No chats match.</div>`;
   $$(".chat-row").forEach(row => {
+    // Label + checkbox: the browser toggles once and fires
+    // change; a click handler here double-toggled it back.
     const cb = row.querySelector("input");
-    const sync = () => {
+    cb.addEventListener("change", () => {
       const id = row.getAttribute("data-id");
       const cur = selectedIds();
       if (cb.checked && !cur.includes(id)) cur.push(id);
-      if (!cb.checked) setSelectedIds(cur.filter(x => x !== id));
-      else setSelectedIds(cur);
-    };
-    row.addEventListener("click", ev => {
-      if (ev.target.tagName !== "INPUT") cb.checked = !cb.checked;
-      sync();
+      setSelectedIds(cb.checked ? cur : cur.filter(x => x !== id));
     });
   });
   drawChips();
@@ -154,7 +151,7 @@ function fillForms(s) {
   filled = true;
   const e = s.env || {};
   $("#tgId").value = e.TG_API_ID || "";
-  $("#tgHash").value = e.TG_API_HASH || "";
+  $("#tgHash").placeholder = e.TG_API_HASH_SET ? "unchanged (saved)" : "API hash";
   $("#tgPhone").value = e.TG_PHONE || "";
   $("#tgChan").value = (e.TG_CHANNEL_ID || "").replace(/,/g, "\n");
   drawChips();
@@ -162,7 +159,7 @@ function fillForms(s) {
   const qe = $("#torrentEngine"); if (qe) qe.value = e.TORRENT_ENGINE || "aria2";
   const qu = $("#qbitUrl"); if (qu && document.activeElement !== qu) qu.value = e.QBIT_URL || "";
   const qn = $("#qbitUser"); if (qn && document.activeElement !== qn) qn.value = e.QBIT_USERNAME || "";
-  $("#jfKey").value = e.JELLYFIN_KEY || "";
+  $("#jfKey").placeholder = e.JELLYFIN_KEY_SET ? "unchanged (saved)" : "API key";
   const smb = s.smb || {};
   $("#smbShare").value = smb.share || "library";
   $("#smbUser").value = smb.username || "pulse";
@@ -177,7 +174,9 @@ function render(s) {
   const lib = s.library || {};
   const jf = s.jellyfin || {};
   const activeJobs = (s.jobs || []).filter(j => j.state === "running" || j.state === "pending");
-  const activeCount = activeJobs.length + (s.aria||[]).length;
+  const ariaGids = new Set((s.aria || []).map(d => d.gid));
+  const nonAriaJobs = activeJobs.filter(j => !j.gid || !ariaGids.has(j.gid));
+  const activeCount = nonAriaJobs.length + (s.aria||[]).length;
   $("#stats").innerHTML = [
     ["🤖", "Bot", s.bot ? "Running" : "Stopped", s.bot ? "Watching your channels" : "Start it from the top bar", s.bot ? "ok" : "bad"],
     ["✈️", "Telegram", s.telegram_session ? "Session saved" : "Login needed", s.telegram_session ? "Signed in and ready" : "Finish setup to download", s.telegram_session ? "ok" : "warn"],
@@ -194,16 +193,19 @@ function render(s) {
       : (healthy ? "Idle and ready for your next file" : "Check the cards below");
     if (ovPulse) ovPulse.className = "ov-pulse" + (healthy ? " on" : (s.bot ? " warn" : " off"));
   }
-  const ovLive = $("#ovLiveCount");
-  if (ovLive) ovLive.textContent = `${(s.aria||[]).filter(d => ["active","waiting","paused"].includes(d.status)).length} active`;
-
   const live = (s.aria || []).filter(d => d.status === "active" || d.status === "waiting" || d.status === "paused");
-  $("#liveList").innerHTML = live.length ? live.map(d =>
+  const ovLive = $("#ovLiveCount");
+  if (ovLive) ovLive.textContent = `${live.length + nonAriaJobs.length} active`;
+  const liveRows = live.map(d =>
     rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s · ${d.peers||0} peers · ${Math.round(Number(d.progress)||0)}%`, d.progress,
       `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>
        <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
-       <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`)
-  ).join("") : `<div class="empty"><strong>Nothing moving yet</strong>Send a file or magnet in Telegram, or queue a link under Downloads.</div>`;
+       <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`))
+    .concat(nonAriaJobs.map(j =>
+      rowHtml(`#${j.id} · ${j.name}`, `${j.type} · ${j.state} · ${bytes(j.done_bytes)} / ${bytes(j.total_bytes)} · ${bytes(j.speed)}/s`, j.progress,
+        `<button data-job="${j.id}">Cancel</button>`)));
+  $("#liveList").innerHTML = liveRows.length ? liveRows.join("")
+    : `<div class="empty"><strong>Nothing moving yet</strong>Send a file or magnet in Telegram, or queue a link under Downloads.</div>`;
 
   $("#ariaList").innerHTML = (s.aria || []).length ? s.aria.map(d =>
     rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s`, d.progress,

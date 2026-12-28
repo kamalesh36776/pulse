@@ -13,3 +13,4 @@ smb.cred
 gdrive_cookies.txt
 jobs.db*
 logs/
+.ruff_cache/

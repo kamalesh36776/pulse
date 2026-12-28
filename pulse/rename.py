@@ -242,6 +242,10 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
             folder.mkdir(parents=True, exist_ok=True)
             target = folder / clean
             if target.resolve() == path:
+                # Already clean: still counts as renamed, or the
+                # qBittorrent watcher fails a completed download
+                # whose name needed no change.
+                renamed.append(target.name)
                 clean_mkv_titles(target)
                 continue
             if target.exists():

@@ -7,6 +7,14 @@ ARIA2_PORT="${ARIA2_PORT:-6800}"
 ARIA2_SECRET="${ARIA2_SECRET:-}"
 LOG_DIR="${DATA}/logs"
 
+# Prefer ARIA2_SECRET saved by the web panel in /data/.env so a
+# panel update takes effect on container restart (compose env is
+# only read at container creation).
+if [[ -f "$DATA/.env" ]]; then
+  ENV_SECRET="$(grep -E '^ARIA2_SECRET=' "$DATA/.env" | tail -1 | cut -d= -f2- | tr -d '\r' || true)"
+  [[ -n "$ENV_SECRET" ]] && ARIA2_SECRET="$ENV_SECRET"
+fi
+
 mkdir -p "$DATA" "$LOG_DIR" \
   "$LIB/movies" "$LIB/series" "$LIB/anime" "$LIB/4k" "$LIB/songs"
 # Rotate aria2 log past 10 MB so it cannot fill the disk.

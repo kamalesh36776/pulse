@@ -345,8 +345,6 @@ class TestParallelSegments(unittest.TestCase):
             self.assertEqual(v["tg_parallel"], 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestNetguardAndUpdates(unittest.TestCase):
@@ -563,7 +561,7 @@ class Test241SegmentedDownload(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [t for t in asyncio.all_tasks()
                  if t is not asyncio.current_task()], [])
-            sidecar = dest / "Movie (2024).mkv.part.json"
+            sidecar = ctx.staging_dir / "Movie (2024).mkv.part.json"
             saved = json.loads(sidecar.read_text())
             self.assertEqual(sum(saved["done"]), 3)  # one chunk each
             self.assertEqual(saved["doc_id"], "111")
@@ -630,7 +628,7 @@ class Test241SegmentedDownload(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await file_dl(ctx)
             saved = json.loads(
-                (dest / "Movie (2024).mkv.part.json").read_text())
+                (ctx.staging_dir / "Movie (2024).mkv.part.json").read_text())
             self.assertEqual(saved["done"], [False] * 16)
             self.assertFalse((dest / "Movie (2024).mkv").exists())
 
@@ -648,7 +646,7 @@ class Test241SegmentedDownload(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(RuntimeError):
                     await file_dl(ctx)
             saved = json.loads(
-                (dest / "Movie (2024).mkv.part.json").read_text())
+                (ctx.staging_dir / "Movie (2024).mkv.part.json").read_text())
             self.assertEqual(saved["done"], [False] * 16)
 
 
@@ -999,13 +997,13 @@ class Test242DownloadFixes(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "movies"
             dest.mkdir()
-            sidecar = dest / "Movie (2024).mkv.part.json"
+            ctx = self._ctx(tmp, dest, tg=self._full_tg(data), total=total)
+            sidecar = ctx.staging_dir / "Movie (2024).mkv.part.json"
 
             def checking_truncate(fd, length):
                 sidecar_at_truncate.append(sidecar.exists())
                 return real_truncate(fd, length)
 
-            ctx = self._ctx(tmp, dest, tg=self._full_tg(data), total=total)
             with mock.patch.object(dl, "write_sidecar_atomic", counting_write), \
                     mock.patch.object(dl.os, "ftruncate", checking_truncate):
                 await file_dl(ctx)
@@ -2283,3 +2281,144 @@ class Test272DeepSeekReview(unittest.TestCase):
             rotate_log(log, max_bytes=50)
             self.assertFalse(log.exists())
             self.assertTrue((Path(td) / "bot.log.1").exists())
+
+
+class Test273GeminiReview(unittest.TestCase):
+    def test_cancel_typo_does_not_cancel_latest(self):
+        from pulse.commands import parse_message
+        self.assertEqual(parse_message("cancel foo").kind, "ignore")
+        self.assertEqual(parse_message("pause xyz").kind, "ignore")
+        self.assertEqual(parse_message("cancel").target, "latest")
+        self.assertEqual(parse_message("cancel 12").job_id, 12)
+
+    def test_rename_already_clean_counts(self):
+        import tempfile
+
+        from pulse.rename import rename_media_files
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d) / "Movie (2024)"
+            folder.mkdir()
+            f = folder / "Movie (2024).mkv"
+            f.write_bytes(b"x")
+            self.assertEqual(rename_media_files([str(f)], d),
+                             ["Movie (2024).mkv"])
+
+    def test_mkvmeta_audio_sub_counters_separate(self):
+        from pulse.mkvmeta import plan_track_titles
+        tracks = [
+            {"id": 0, "type": "video", "codec": "V", "properties": {}},
+            {"id": 1, "type": "audio", "codec": "A1",
+             "properties": {"language": "tam", "audio_channels": 6}},
+            {"id": 2, "type": "audio", "codec": "A2",
+             "properties": {"language": "tam", "audio_channels": 6}},
+            {"id": 3, "type": "subtitles", "codec": "S",
+             "properties": {"language": "tam"}},
+            {"id": 4, "type": "subtitles", "codec": "S",
+             "properties": {"language": "tam"}},
+        ]
+        plan = plan_track_titles(tracks, "Movie (2024)")
+        self.assertEqual(plan[3], "Tamil")
+        self.assertEqual(plan[4], "Tamil 2")
+
+    def test_verify_password_tampered_params_fail_closed(self):
+        from pulse.auth import verify_password
+        # n within bounds but not a power of two: scrypt raises.
+        stored = "scrypt$10000$8$1$" + "00" * 16 + "$" + "ab" * 32
+        self.assertFalse(verify_password("x", stored))
+
+    def test_qbit_add_torrent_file_409_adopts(self):
+        import tempfile
+        from unittest import mock
+
+        from pulse.qbittorrent import QBittorrent, QBittorrentError
+        client = QBittorrent("http://q:8080", "u", "p")
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "a.torrent"
+            f.write_bytes(b"d4:infodee")
+            with mock.patch.object(client, "ensure_category"), \
+                    mock.patch.object(
+                        client, "_call",
+                        side_effect=QBittorrentError(
+                            "qBittorrent HTTP 409 on /torrents/add")):
+                # No raise: existing torrent adopted.
+                self.assertIsInstance(
+                    client.add_torrent_file(f, "/pulse-library/movies", 1),
+                    str)
+
+    def test_config_env_keys_include_qbit_downloads_root(self):
+        from pulse.config import ENV_KEYS
+        self.assertIn("QBIT_DOWNLOADS_ROOT", ENV_KEYS)
+
+    def test_delete_later_never_deletes_panel(self):
+        from pulse.bot import BotService
+        svc = BotService.__new__(BotService)
+        svc._panel_msg = object()
+        # Would schedule a task if not guarded; no running loop here.
+        svc._delete_later(svc._panel_msg, 10)
+
+
+class Test273Staging(unittest.TestCase):
+    def _ctx(self, tmp, job_id=7):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import JobContext
+        dest = pathlib.Path(tmp) / "movies"
+        dest.mkdir(parents=True, exist_ok=True)
+        store = SimpleNamespace(patch_meta=lambda *a, **k: None,
+                                get=lambda i: None,
+                                get_state=lambda i: "running")
+        return JobContext(
+            job_id=job_id, event=None, dest=str(dest), meta={},
+            settings=SimpleNamespace(library_root=pathlib.Path(tmp),
+                                     data_dir=pathlib.Path(tmp),
+                                     ui_secs=10**12),
+            store=store, aria=None, tg=None, active={},
+            reply=None, edit=None), dest
+
+    def test_partial_in_staging_not_library_and_finalize_moves_clean(self):
+        import tempfile
+
+        from pulse.downloaders import finalize_to_library
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            staging = ctx.ensure_staging()
+            self.assertIn(".pulse-staging", staging.parts)
+            self.assertFalse(staging.is_relative_to(dest))
+            ugly = staging / "www.1TamilMV.de - Hail Mary (2026) Tamil HDRip 1080p.mkv"
+            ugly.write_bytes(b"x")
+            self.assertEqual(list(dest.iterdir()), [])  # nothing scanned
+            renamed = finalize_to_library(ctx, [str(ugly)])
+            self.assertEqual(renamed, ["Hail Mary (2026).mkv"])
+            self.assertTrue(
+                (dest / "Hail Mary (2026)" / "Hail Mary (2026).mkv").exists())
+            self.assertFalse(staging.exists())
+
+    def test_finalize_legacy_file_in_dest(self):
+        import tempfile
+
+        from pulse.downloaders import finalize_to_library
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            ugly = dest / "www.1TamilMV.de - Cosmic Samson (2026) HDRip.mkv"
+            ugly.write_bytes(b"x")
+            renamed = finalize_to_library(ctx, [str(ugly)], False)
+            self.assertEqual(renamed, ["Cosmic Samson (2026).mkv"])
+            self.assertTrue((dest / "Cosmic Samson (2026)"
+                             / "Cosmic Samson (2026).mkv").exists())
+            self.assertFalse(ugly.exists())
+
+    def test_cancel_cleanup_removes_staging(self):
+        import tempfile
+
+        from pulse.downloaders import cleanup_cancelled_job
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            staging = ctx.ensure_staging()
+            (staging / "partial.mkv").write_bytes(b"x")
+            cleanup_cancelled_job(None, str(dest),
+                                  {"staging": str(staging)})
+            self.assertFalse(staging.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

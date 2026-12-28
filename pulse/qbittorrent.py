@@ -244,11 +244,19 @@ class QBittorrent:
                          job_id: int) -> str:
         data = Path(path).read_bytes()
         self.ensure_category()
-        self._call("/torrents/add", {
-            "category": CATEGORY, "savepath": save_path,
-            "tags": f"pulse-job-{job_id}", "paused": "false", "stopped": "false",
-            "autoTMM": "false", "useDownloadPath": "false",
-        }, files={"torrents": (Path(path).name, data)})
+        try:
+            self._call("/torrents/add", {
+                "category": CATEGORY, "savepath": save_path,
+                "tags": f"pulse-job-{job_id}", "paused": "false",
+                "stopped": "false", "autoTMM": "false",
+                "useDownloadPath": "false",
+            }, files={"torrents": (Path(path).name, data)})
+        except QBittorrentError as exc:
+            # 409 = already present (restart race): adopt it, same
+            # as add_magnet; the watcher's category check still
+            # refuses a non-pulse torrent with this hash.
+            if "HTTP 409" not in str(exc):
+                raise
         return torrent_infohash(data) or ""
 
     def _control(self, new: str, old: str, infohash: str) -> None:

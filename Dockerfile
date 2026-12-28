@@ -18,7 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         mkvtoolnix \
         ca-certificates \
         tini \
-        cifs-utils \
         procps \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv

@@ -151,7 +151,7 @@
           <h2>Telegram</h2>
           <div class="grid2">
             <label>API ID<input id="tgId"></label>
-            <label>API hash<input id="tgHash"></label>
+            <label>API hash<input id="tgHash" type="password" placeholder="unchanged" autocomplete="off"></label>
           </div>
           <label>Phone<input id="tgPhone" placeholder="+91xxxxxxxxxx"></label>
           <div class="actions">
@@ -210,7 +210,7 @@
         <div class="card">
           <h2>Jellyfin</h2>
           <label>URL<input id="jfUrl"></label>
-          <label>API key<input id="jfKey"></label>
+          <label>API key<input id="jfKey" type="password" placeholder="unchanged" autocomplete="off"></label>
           <div class="actions">
             <button id="saveJfBtn" class="primary">Save and test</button>
           </div>
@@ -235,6 +235,6 @@
       </section>
     </main>
   </div>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

@@ -95,7 +95,9 @@ def parse_message(text: str | None, has_document: bool = False) -> ParsedCommand
             if len(parts) == 2 and parts[1].lstrip("-").isdigit():
                 return ParsedCommand("control", action=action,
                                      target=parts[1], job_id=int(parts[1]))
-            return ParsedCommand("control", action=action, target="latest")
+            # "cancel foo" is a typo, not an instruction: never
+            # cancel the latest job on an unrecognised target.
+            return ParsedCommand("ignore")
         # Folder command alone sets the default — but a document captioned
         # "/movies" must still be downloaded into movies.
         if low in FOLDER_COMMANDS:

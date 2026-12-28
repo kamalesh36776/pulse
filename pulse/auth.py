@@ -57,9 +57,12 @@ def verify_password(password: str, stored: str) -> bool:
             salt, hash_hex = bytes.fromhex(parts[0]), parts[1]
         else:
             return False
-    except ValueError:
+        candidate = hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p_)
+    except (ValueError, OverflowError):
+        # Bad hex, or stored params scrypt rejects (n not a power
+        # of two, absurd memory): a tampered web.json must fail
+        # closed, not crash the login route.
         return False
-    candidate = hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p_)
     return hmac.compare_digest(candidate.hex(), hash_hex)
 
 

@@ -312,8 +312,6 @@ class Test250Home(unittest.TestCase):
             self.client.post(f"/api/job/{job_id}/cancel").status_code, 200)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 @unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
@@ -352,3 +350,52 @@ class Test260QBitSettings(unittest.TestCase):
         self.assertNotIn("hunter2", str(state))
         env = self.settings.env_values()
         self.assertEqual(env["QBIT_PASSWORD"], "hunter2")
+
+
+@unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
+class Test273GeminiWeb(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["BOT_BASE_DIR"] = str(root / "data")
+        os.environ["LIBRARY_ROOT"] = str(root / "library")
+        os.environ["PULSE_ALLOW_PUBLIC"] = "true"
+        from pulse.config import Settings
+        from pulse.web import create_app
+        self.settings = Settings(data_dir=root / "data",
+                                 library_root=root / "library")
+        self.client = TestClient(create_app(self.settings))
+        self.client.post("/api/setup-admin",
+                         data={"user": "k", "password": "secret1"})
+
+    def tearDown(self):
+        os.environ.pop("PULSE_ALLOW_PUBLIC", None)
+        self.tmp.cleanup()
+
+    def test_state_never_leaks_secrets(self):
+        self.settings.update_env({"TG_API_HASH": "hashsecret",
+                                  "JELLYFIN_KEY": "jfsecret"})
+        env = self.client.get("/api/state").json()["env"]
+        self.assertNotIn("TG_API_HASH", env)
+        self.assertNotIn("JELLYFIN_KEY", env)
+        self.assertTrue(env["TG_API_HASH_SET"])
+        self.assertTrue(env["JELLYFIN_KEY_SET"])
+
+    def test_save_jellyfin_blank_key_keeps_saved(self):
+        self.settings.update_env({"JELLYFIN_KEY": "keepme"})
+        self.client.post("/api/jellyfin", data={
+            "url": "http://127.0.0.1:9", "key": ""})
+        self.assertEqual(
+            self.settings.env_values().get("JELLYFIN_KEY"), "keepme")
+
+    def test_add_gdrive_link_queues_as_gdrive(self):
+        resp = self.client.post("/api/add", data={
+            "url": "https://drive.google.com/file/d/abc/view",
+            "folder": "movies"})
+        self.assertEqual(resp.status_code, 200)
+        jobs = self.client.get("/api/state").json()["jobs"]
+        self.assertTrue(any(j["type"] == "gdrive" for j in jobs))
+
+
+if __name__ == "__main__":
+    unittest.main()

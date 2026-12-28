@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -166,6 +167,40 @@ class JobContext:
     env: dict[str, str] = field(default_factory=dict)
     qbit: Any = None                # qbittorrent.QBittorrent (lazy)
 
+    @property
+    def staging_dir(self) -> Path:
+        """Per-job staging OUTSIDE Jellyfin-scanned library folders.
+
+        Downloads used to land directly in library/movies etc., so
+        when one job finished and triggered a Jellyfin refresh, the
+        other still-downloading ugly-named partials got scanned into
+        Recently Added. Staging lives at
+        <library>/.pulse-staging/<folder>/job-<id>: same filesystem
+        (atomic move on completion), not inside any library folder
+        Jellyfin scans.
+        """
+        dest = Path(self.dest)
+        root = getattr(self.settings, "library_root", None)
+        base = Path(root) if root else dest.parent
+        return base / ".pulse-staging" / dest.name / f"job-{self.job_id}"
+
+    def ensure_staging(self) -> Path:
+        staging = self.staging_dir
+        staging.mkdir(parents=True, exist_ok=True)
+        # qBittorrent runs as uid 1000; every level must be writable.
+        for parent in (staging, staging.parent, staging.parent.parent):
+            try:
+                os.chmod(parent, 0o777)
+            except OSError:
+                pass
+        if self.meta.get("staging") != str(staging):
+            self.meta["staging"] = str(staging)
+            try:
+                self.store.patch_meta(self.job_id, staging=str(staging))
+            except Exception:
+                pass
+        return staging
+
     def qbittorrent(self) -> Any:
         if self.qbit is None:
             self.qbit = client_from_env(self.env)
@@ -299,6 +334,7 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
     which is how partials used to survive cancellation. Idempotent.
     """
     removed = 0
+    staging = (meta or {}).get("staging")
     had_engine_job = bool((meta or {}).get("qbit_hash")
                           or (meta or {}).get("gid"))
     infohash = (meta or {}).get("qbit_hash")
@@ -315,12 +351,17 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
         except Exception as exc:
             log.debug("qBittorrent delete during cancel cleanup: %s", exc)
         removed += _delete_partial_files(paths, dest)
+        if staging:
+            removed += _delete_partial_files(paths, staging)
     gid = (meta or {}).get("gid")
     if gid and aria is None:
         # aria2 unreachable: persisted paths still let us clear
         # partials (and the Jellyfin ghost) instead of stranding them.
         removed += _delete_partial_files(
             list(meta.get("files") or []), dest)
+        if staging:
+            removed += _delete_partial_files(
+                list(meta.get("files") or []), staging)
     if gid and aria is not None:
         paths = []
         try:
@@ -332,23 +373,106 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
         except Exception as exc:
             log.debug("aria2 remove during cancel cleanup failed: %s", exc)
         removed += _delete_partial_files(paths, dest)
+        if staging:
+            removed += _delete_partial_files(paths, staging)
     tmp = (meta or {}).get("gdown_tmp")
     if tmp:  # per-job gdown temp folder, only ever ours to delete
         tmp_path = Path(str(tmp))
         if tmp_path.name.startswith(".pulse-gdown-") and \
-                tmp_path.resolve().parent == Path(dest).resolve():
+                tmp_path.resolve().parent in (
+                    Path(dest).resolve(),
+                    Path(staging).resolve() if staging else Path(dest).resolve()):
             shutil.rmtree(tmp_path, ignore_errors=True)
     name = (meta or {}).get("name")
     if name and (meta or {}).get("type") in (None, "file"):
         # Telegram-file partial: <name>.part + bitmap sidecar
-        part = Path(dest) / (Path(str(name)).name + ".part")
-        removed += _delete_partial_files(
-            [part, part.with_name(part.name + ".json")], dest)
+        for root in (dest, staging):
+            if not root:
+                continue
+            part = Path(root) / (Path(str(name)).name + ".part")
+            removed += _delete_partial_files(
+                [part, part.with_name(part.name + ".json")], root)
+    if staging:
+        # Whole per-job staging tree is ours; clear it on cancel.
+        staging_path = Path(str(staging))
+        if staging_path.name.startswith("job-") and \
+                ".pulse-staging" in staging_path.parts:
+            shutil.rmtree(staging_path, ignore_errors=True)
     if env and (removed or had_engine_job):
         # Partials may already be gone (watcher cleaned first) while
         # Jellyfin still holds the ghost entry; debounce coalesces.
         refresh_jellyfin_after_cancel(env)
     return removed
+
+
+def finalize_to_library(ctx: JobContext, paths: list,
+                        move_unrenamed: bool = True) -> list[str]:
+    """Rename+clean in staging, then move the clean result to dest.
+
+    Paths may be in staging (new jobs), in dest (legacy in-flight
+    jobs started before staging existed), or in qBittorrent's temp
+    root; anything outside staging is moved in first. Only the
+    clean, organised folder/file ever lands in the library dest,
+    so a Jellyfin refresh can never scan an ugly partial.
+    Returns renamed names ([] when no media was found).
+    """
+    staging = ctx.ensure_staging()
+    dest = Path(ctx.dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    staged: list[str] = []
+    for item in paths or []:
+        path = Path(str(item))
+        if not path.exists():
+            continue
+        if path.resolve().is_relative_to(staging.resolve()):
+            staged.append(str(path))
+        else:
+            target = staging / path.name
+            if target.exists() and target.resolve() != path.resolve():
+                base, ext = target.stem, target.suffix
+                index = 2
+                while target.with_name(f"{base} ({index}){ext}").exists():
+                    index += 1
+                target = target.with_name(f"{base} ({index}){ext}")
+            shutil.move(str(path), str(target))
+            staged.append(str(target))
+    renamed = rename_media_files(staged, str(staging))
+    if not renamed:
+        if move_unrenamed:  # non-media download: keep old behaviour
+            for item in staged:
+                src = Path(item)
+                if src.exists():
+                    shutil.move(str(src), str(dest / src.name))
+            shutil.rmtree(staging, ignore_errors=True)
+        return []
+    # Move each renamed item's top-level folder (Movie (2024)/,
+    # Show/) or bare file into dest, merging on collision.
+    moved_tops: set[Path] = set()
+    for name in renamed:
+        found = next((f for f in staging.rglob(name) if f.is_file()), None)
+        if found is None:
+            continue
+        rel = found.relative_to(staging)
+        top = staging / rel.parts[0] if len(rel.parts) > 1 else found
+        if top in moved_tops:
+            continue
+        moved_tops.add(top)
+        target = dest / top.name
+        if not target.exists():
+            shutil.move(str(top), str(target))
+        elif top.is_dir():
+            for src in sorted(top.rglob("*")):
+                if src.is_file():
+                    dst = target / src.relative_to(top)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        dst = dst.with_name(
+                            f"{dst.stem} (2){dst.suffix}")
+                    shutil.move(str(src), str(dst))
+        else:
+            shutil.move(str(top), str(dest / f"{top.stem} (2){top.suffix}"))
+    shutil.rmtree(staging, ignore_errors=True)
+    return renamed
 
 
 async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
@@ -370,7 +494,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
         ctx.meta["files"] = known_paths
     pause_applied: bool | None = None  # what we last set on this GID
 
-    def enforce_pause() -> None:
+    async def enforce_pause() -> None:
         """Apply the job's paused flag to the CURRENT gid.
 
         Pause pressed before the GID existed (or during magnet
@@ -383,21 +507,21 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
         want = ctx.paused()
         if want and pause_applied is not True:
             try:
-                ctx.aria.pause(gid)
+                await asyncio.to_thread(ctx.aria.pause, gid)
                 pause_applied = True
             except Exception as exc:
                 log.debug("aria2 pause job #%s gid %s: %s",
                           ctx.job_id, gid, exc)
         elif not want and pause_applied is True:
             try:
-                ctx.aria.resume(gid)
+                await asyncio.to_thread(ctx.aria.resume, gid)
                 pause_applied = False
             except Exception as exc:
                 log.debug("aria2 resume job #%s gid %s: %s",
                           ctx.job_id, gid, exc)
 
     try:
-        enforce_pause()
+        await enforce_pause()
         while True:
             # Sleep in short slices so cancellation stays responsive
             # without busy-polling the aria2 RPC.
@@ -435,7 +559,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                     ctx.meta["files"] = paths_now
             except Exception:
                 pass
-            enforce_pause()
+            await enforce_pause()
 
             follow_ids = getattr(current, "followed_by_ids", None) or []
             if follow_ids:
@@ -448,7 +572,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                 if ctx.job_id in ctx.active:
                     ctx.active[ctx.job_id]["gid"] = gid
                 pause_applied = None  # new GID: re-apply pause to it
-                enforce_pause()
+                await enforce_pause()
                 continue
 
             is_metadata = bool(getattr(current, "is_metadata", False))
@@ -465,7 +589,8 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                 except Exception as exc:
                     log.warning("Could not read download file list: %s", exc)
                     paths = []
-                renamed = rename_media_files(paths, ctx.dest)
+                renamed = await asyncio.to_thread(
+                    finalize_to_library, ctx, paths)
                 if len(renamed) == 1:
                     display_name = renamed[0]
                 elif renamed:
@@ -486,7 +611,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
                     f"📂 `{dest_name}`",
                 ]), force=True)
                 # Complete card stays (Kamalesh: know done vs not).
-                ctx.refresh_jellyfin()
+                await asyncio.to_thread(ctx.refresh_jellyfin)
                 return
 
             # Back off once bytes are flowing; UI edits are throttled anyway.
@@ -521,7 +646,8 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
             # known_paths/meta cover a GID already removed externally.
             meta = {**ctx.meta, "gid": gid,
                     "files": known_paths or ctx.meta.get("files") or []}
-            removed = cleanup_cancelled_job(ctx.aria, ctx.dest, meta, env=ctx.env)
+            removed = await asyncio.to_thread(
+                cleanup_cancelled_job, ctx.aria, ctx.dest, meta, env=ctx.env)
         else:  # shutdown/restart: keep partials so it resumes
             removed = 0
         log.info("Job #%s cancelled; removed %d partial file(s)",
@@ -574,14 +700,17 @@ def _ensure_dest_writable(dest: str) -> None:
         log.warning("dest %s not made writable: %s", dest, exc)
 
 def _qbit_save_path(ctx: JobContext) -> str:
-    """Save path as qBittorrent sees it (library mounted there)."""
+    """Save path as qBittorrent sees it: per-job staging, so partials
+    never sit in a Jellyfin-scanned library folder."""
     root = (ctx.env.get("QBIT_LIBRARY_ROOT") or "/pulse-library").rstrip("/")
-    dest = Path(ctx.dest)
+    staging = ctx.ensure_staging()
     try:
-        rel = dest.resolve().relative_to(ctx.settings.library_root.resolve())
+        rel = staging.resolve().relative_to(
+            ctx.settings.library_root.resolve())
         return f"{root}/{rel.as_posix()}"
     except Exception:
-        return f"{root}/{dest.name}"
+        return (f"{root}/.pulse-staging/{Path(ctx.dest).name}"
+                f"/job-{ctx.job_id}")
 
 
 
@@ -621,7 +750,8 @@ def _qbit_file_paths(ctx: JobContext, current: dict,
                            for n in names]
     if content and not names:
         candidates.append(_map_qbit_path(ctx, content))
-    candidates += [str(Path(ctx.dest) / n) for n in names]
+    candidates += [str(ctx.staging_dir / n) for n in names]
+    candidates += [str(Path(ctx.dest) / n) for n in names]  # legacy
     seen, out = set(), []
     for c in candidates:
         if c not in seen:
@@ -639,21 +769,21 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
     pause_applied: bool | None = None
     error_recovered = False
 
-    def enforce_pause() -> None:
+    async def enforce_pause() -> None:
         nonlocal pause_applied
         want = ctx.paused()
         try:
             if want and pause_applied is not True:
-                qbit.pause(infohash)
+                await asyncio.to_thread(qbit.pause, infohash)
                 pause_applied = True
             elif not want and pause_applied is True:
-                qbit.resume(infohash)
+                await asyncio.to_thread(qbit.resume, infohash)
                 pause_applied = False
         except Exception as exc:
             log.debug("qBittorrent pause job #%s: %s", ctx.job_id, exc)
 
     try:
-        enforce_pause()
+        await enforce_pause()
         while True:
             waited = 0.0
             while waited < 2.0:
@@ -675,7 +805,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
             if current is None:
                 raise RuntimeError(
                     "Torrent vanished from qBittorrent (removed externally?).")
-            enforce_pause()
+            await enforce_pause()
             state = str(current.get("state", ""))
             progress = float(current.get("progress") or 0)
             total = int(current.get("size") or current.get("total_size") or 0)
@@ -690,7 +820,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                     # + start. Permission errors (jobs 32-34) clear
                     # this way; a bare retry loop never did.
                     error_recovered = True
-                    _ensure_dest_writable(ctx.dest)
+                    ctx.ensure_staging()
                     log.warning(
                         "Job #%s qBittorrent state %s; recheck+start",
                         ctx.job_id, state)
@@ -716,21 +846,12 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                     raise RuntimeError(
                         "qBittorrent complete but files not found at "
                         + ", ".join(paths[:3]))
-                # rename_media_files only accepts files under dest:
-                # move temp-path completions in first.
-                staged = []
-                for x in existing:
-                    xp = Path(x)
-                    if xp.resolve().is_relative_to(Path(ctx.dest).resolve()):
-                        staged.append(x)
-                    else:
-                        target = Path(ctx.dest) / xp.name
-                        if target.exists() and target.resolve() != xp.resolve():
-                            raise RuntimeError(
-                                f"completion target already exists: {target}")
-                        shutil.move(str(xp), str(target))
-                        staged.append(str(target))
-                renamed = rename_media_files(staged, ctx.dest)
+                # Rename+clean in staging, move clean folder to
+                # dest. Legacy jobs (savepath was dest) and
+                # temp-path completions are moved into staging
+                # first by finalize_to_library.
+                renamed = await asyncio.to_thread(
+                    finalize_to_library, ctx, existing, False)
                 if not renamed:
                     raise RuntimeError(
                         "qBittorrent complete but rename found no media "
@@ -751,7 +872,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                     f"📂 `{dest_name}`",
                 ]), force=True)
                 # Complete card stays (Kamalesh: know done vs not).
-                ctx.refresh_jellyfin()
+                await asyncio.to_thread(ctx.refresh_jellyfin)
                 return
             if total and time.time() - last_ui >= ctx.settings.ui_secs:
                 last_ui = time.time()
@@ -775,8 +896,9 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
     except asyncio.CancelledError:
         if ctx.user_cancelled():
             meta = {**ctx.meta, "qbit_hash": infohash}
-            removed = cleanup_cancelled_job(None, ctx.dest, meta, qbit=qbit,
-                                        env=ctx.env)
+            removed = await asyncio.to_thread(
+                cleanup_cancelled_job, None, ctx.dest, meta, qbit=qbit,
+                env=ctx.env)
         else:
             removed = 0
         log.info("Job #%s cancelled; removed %d partial file(s)",
@@ -792,7 +914,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
 
 
 async def _qbit_magnet(ctx: JobContext, msg: Any) -> None:
-    _ensure_dest_writable(ctx.dest)
+    ctx.ensure_staging()
     qbit = ctx.qbittorrent()
     infohash = ctx.meta.get("qbit_hash") or magnet_infohash(ctx.meta["url"])
     existing = None
@@ -826,7 +948,7 @@ async def magnet_dl(ctx: JobContext) -> None:
         f"📂 `{Path(ctx.dest).name}`", "⏳ Connecting to aria2c...",
     ]))
     await _resume_or_add(ctx, msg, "🧲", "Torrent",
-                         lambda: ctx.aria.add_magnet(ctx.meta["url"], ctx.dest))
+                         lambda: ctx.aria.add_magnet(ctx.meta["url"], str(ctx.ensure_staging())))
 
 
 async def _recover_event(ctx: JobContext) -> Any:
@@ -861,8 +983,20 @@ async def torrent_dl(ctx: JobContext) -> None:
             await _watch_qbittorrent(ctx, msg, ctx.meta["qbit_hash"])
             return
     if ctx.meta.get("gid") and not ctx.use_qbittorrent():
-        await _resume_or_add(ctx, msg, "🧲", "Torrent", lambda: None)
-        return
+        # _resume_or_add's add() here was lambda: None — an expired
+        # GID crashed on None.gid instead of re-downloading the
+        # .torrent attachment below.
+        try:
+            download = await asyncio.to_thread(ctx.aria.get, ctx.meta["gid"])
+            if ctx.job_id in ctx.active:
+                ctx.active[ctx.job_id]["gid"] = download.gid
+            await _watch_aria2(ctx, msg, download, "🧲", "Torrent")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.info("Job #%s: old torrent GID unusable (%s); "
+                     "re-downloading .torrent", ctx.job_id, exc)
     fd, torrent_path = tempfile.mkstemp(
         prefix="torrent-", suffix=".torrent", dir=str(ctx.settings.data_dir)
     )
@@ -872,7 +1006,7 @@ async def torrent_dl(ctx: JobContext) -> None:
         if not result or not os.path.exists(torrent_path) or os.path.getsize(torrent_path) == 0:
             raise RuntimeError("Telegram returned an empty torrent attachment.")
         if ctx.use_qbittorrent():
-            _ensure_dest_writable(ctx.dest)
+            ctx.ensure_staging()
             infohash = await asyncio.to_thread(
                 ctx.qbittorrent().add_torrent_file, torrent_path,
                 _qbit_save_path(ctx), ctx.job_id)
@@ -886,7 +1020,8 @@ async def torrent_dl(ctx: JobContext) -> None:
                 ctx.active[ctx.job_id]["qbit_hash"] = infohash
             download = None
         else:
-            download = ctx.aria.add_torrent(torrent_path, ctx.dest)
+            download = ctx.aria.add_torrent(
+                torrent_path, str(ctx.ensure_staging()))
     finally:
         try:
             os.remove(torrent_path)
@@ -911,7 +1046,8 @@ async def http_dl(ctx: JobContext) -> None:
     ]))
     await _resume_or_add(
         ctx, msg, "🌐", "HTTP",
-        lambda: ctx.aria.add_uris([ctx.meta["url"]], ctx.dest, out=name),
+        lambda: ctx.aria.add_uris([ctx.meta["url"]],
+                                  str(ctx.ensure_staging()), out=name),
     )
 
 
@@ -926,7 +1062,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
     if cookies_file.exists():
         try:
             download = ctx.aria.add_uris(
-                [url], ctx.dest,
+                [url], str(ctx.ensure_staging()),
                 extra_options={"load-cookies": str(cookies_file)},
             )
             ctx.meta["gid"] = download.gid
@@ -952,9 +1088,9 @@ async def gdrive_dl(ctx: JobContext) -> None:
     # is unambiguously this job's. The old before/after diff of the
     # whole destination renamed (on success) or deleted (on cancel)
     # other concurrent jobs' new files in the same folder.
-    Path(ctx.dest).mkdir(parents=True, exist_ok=True)
+    staging = ctx.ensure_staging()
     tmp_dir = Path(tempfile.mkdtemp(
-        prefix=f".pulse-gdown-{ctx.job_id}-", dir=ctx.dest))
+        prefix=f".pulse-gdown-{ctx.job_id}-", dir=staging))
     # Persisted so cancel cleanup can find it even if this process
     # dies (panel cancel with the bot down).
     ctx.store.patch_meta(ctx.job_id, gdown_tmp=str(tmp_dir))
@@ -973,10 +1109,27 @@ async def gdrive_dl(ctx: JobContext) -> None:
     if ctx.job_id in ctx.active:
         ctx.active[ctx.job_id]["process"] = process
     last_ui = time.time()
+    gdown_paused = False
     try:
         while True:
             if ctx.cancelled():
                 raise asyncio.CancelledError()
+            # Panel pause only writes the flag (no process handle
+            # across processes); honour it here. Bot pause also
+            # SIGSTOPs directly — double-stop is harmless.
+            want_pause = ctx.paused()
+            if want_pause and not gdown_paused:
+                try:
+                    process.send_signal(signal.SIGSTOP)
+                    gdown_paused = True
+                except (ProcessLookupError, OSError):
+                    pass
+            elif not want_pause and gdown_paused:
+                try:
+                    process.send_signal(signal.SIGCONT)
+                    gdown_paused = False
+                except (ProcessLookupError, OSError):
+                    pass
             try:
                 await asyncio.wait_for(process.wait(), timeout=2.0)
                 break
@@ -991,7 +1144,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
             for path in sorted(tmp_dir.rglob("*")):
                 if not path.is_file():
                     continue
-                target = Path(ctx.dest) / path.relative_to(tmp_dir)
+                target = staging / path.relative_to(tmp_dir)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     index = 2
@@ -1002,7 +1155,8 @@ async def gdrive_dl(ctx: JobContext) -> None:
                         f"{target.stem} ({index}){target.suffix}"))
                 shutil.move(str(path), str(target))
                 moved.append(target)
-            rename_media_files(moved, ctx.dest)
+            await asyncio.to_thread(finalize_to_library, ctx, moved)
+            ctx.store.patch_meta(ctx.job_id, progress=100, speed=0)
             ctx.store.set_state(ctx.job_id, "done")
             await ctx.edit(msg, card("✅", "GDrive Complete", ctx.job_id, [
                 f"📂 `{dest_name}`",
@@ -1055,8 +1209,18 @@ async def file_dl(ctx: JobContext) -> None:
         None,
     ) or f"tg_{event.id}"
     name = smart_rename(raw_name)
-    final = safe_join(ctx.dest, name)
+    final = safe_join(str(ctx.ensure_staging()), name)
     part = final.with_name(final.name + ".part")
+    # Legacy in-flight job: .part/sidecar sat in dest (scanned by
+    # Jellyfin). Move them into staging so resume keeps working
+    # and the partial leaves the library folder.
+    legacy_part = Path(ctx.dest) / part.name
+    if not part.exists() and legacy_part.exists():
+        shutil.move(str(legacy_part), str(part))
+        legacy_sidecar = legacy_part.with_name(legacy_part.name + ".json")
+        if legacy_sidecar.exists():
+            shutil.move(str(legacy_sidecar),
+                        str(part.with_name(part.name + ".json")))
     total = getattr(event.document, "size", 0) or 0
     # Persist the name up front so cancel cleanup (e.g. during the
     # retry sleep, before any progress patch) can find the .part.
@@ -1140,12 +1304,19 @@ async def file_dl(ctx: JobContext) -> None:
         last_sidecar_save = now
         chunks_since_save = 0
 
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
-    if total:
-        # Sidecar BEFORE ftruncate: a kill in between must not leave
-        # a full-size zero .part with no bitmap to distrust it.
-        save_sidecar(force=True)
-        os.ftruncate(fd, total)
+    fd = -1
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o644)
+        if total:
+            # Sidecar BEFORE ftruncate: a kill in between must not
+            # leave a full-size zero .part with no bitmap to
+            # distrust it.
+            save_sidecar(force=True)
+            os.ftruncate(fd, total)
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        raise
 
     async def progress() -> None:
         nonlocal last_ui
@@ -1250,7 +1421,7 @@ async def file_dl(ctx: JobContext) -> None:
     except asyncio.CancelledError:
         os.close(fd); fd = -1
         if ctx.user_cancelled():
-            _delete_partial_files([part, sidecar], ctx.dest)
+            _delete_partial_files([part, sidecar], str(ctx.staging_dir))
             ctx.refresh_jellyfin_after_cancel()
         else:
             save_sidecar(force=True)
@@ -1278,10 +1449,13 @@ async def file_dl(ctx: JobContext) -> None:
             f"{human_size(actual)}. Deleted .part — will retry."
         )
     os.replace(part, final)
-    renamed = rename_media_files([final], ctx.dest)
+    renamed = await asyncio.to_thread(
+        finalize_to_library, ctx, [str(final)])
     if renamed:
         name = renamed[0]
     speed = (total - already) / (time.time() - start + 0.001)
+    ctx.store.patch_meta(ctx.job_id, name=name, progress=100,
+                         done_bytes=total, total_bytes=total, speed=0)
     ctx.store.set_state(ctx.job_id, "done")
     await ctx.edit(msg, card("✅", "Complete", ctx.job_id, [
         f"📄 `{md_escape(name)}`", f"📦 `{human_size(total)}`",

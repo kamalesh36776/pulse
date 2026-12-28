@@ -98,7 +98,10 @@ def plan_track_titles(tracks: list[dict], clean_title: str) -> dict[int, str]:
         for t in tracks if t.get("type") == "subtitles"
     )
     plan: dict[int, str] = {}
-    seen: Counter = Counter()
+    # Separate counters: an audio title must not number a
+    # same-language subtitle (or vice versa).
+    seen_audio: Counter = Counter()
+    seen_sub: Counter = Counter()
     for track in tracks:
         props = track.get("properties") or {}
         lang = language_name(props.get("language"))
@@ -111,8 +114,8 @@ def plan_track_titles(tracks: list[dict], clean_title: str) -> dict[int, str]:
                 label = channel_label(props.get("audio_channels"))
                 if label:
                     title = f"{title} {label}"
-            seen[title] += 1
-            if seen[title] > 1 and track.get("codec"):
+            seen_audio[title] += 1
+            if seen_audio[title] > 1 and track.get("codec"):
                 # Same language and layout twice: codec is the
                 # last clean distinguisher left.
                 title = f"{title} ({track['codec']})"
@@ -121,9 +124,9 @@ def plan_track_titles(tracks: list[dict], clean_title: str) -> dict[int, str]:
             if props.get("forced_track"):
                 title = f"{title} (Forced)"
             elif sub_langs[lang] > 1:
-                seen[title] += 1
-                if seen[title] > 1:
-                    title = f"{title} {seen[title]}"
+                seen_sub[title] += 1
+                if seen_sub[title] > 1:
+                    title = f"{title} {seen_sub[title]}"
         else:
             # Buttons and anything else: no title at all.
             title = ""

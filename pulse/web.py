@@ -29,6 +29,7 @@ from . import __version__
 from . import jellyfin as jellyfin_mod
 from .aria2_client import Aria2
 from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
+from .commands import classify_url
 from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
                      load_panel_settings, rotate_log, secure_permissions)
 from .downloaders import cleanup_cancelled_job
@@ -112,6 +113,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     bot = BotProcess(settings)
     pending_tg: dict[str, Any] = {}
     speed_history: deque = deque(maxlen=120)  # (ts, bytes/s) samples
+    # One shared JobStore (it is thread-safe) instead of opening a
+    # fresh SQLite connection per request; closed at shutdown.
+    _store_lock = threading.Lock()
+    _shared_store: list[JobStore | None] = [None]
+    # TTL cache for slow status probes the 2.5s panel poll hits.
+    _status_cache: dict[str, tuple[float, Any]] = {}
+
+    def cached(key: str, ttl: float, fn):
+        now = time.monotonic()
+        hit = _status_cache.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        val = fn()
+        _status_cache[key] = (now, val)
+        return val
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -136,6 +152,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.info("Bot autostart: %s", bot.start())
         yield
         bot.stop()
+        with _store_lock:
+            if _shared_store[0] is not None:
+                _shared_store[0].close()
+                _shared_store[0] = None
 
     app = FastAPI(title="Pulse", lifespan=lifespan)
 
@@ -175,10 +195,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def qbit():
         return client_from_env(settings.env_values())
 
-    def jobs_store() -> JobStore | None:
-        if not settings.jobs_db.exists():
-            return None
-        return JobStore(settings.jobs_db)
+    def jobs_store(create: bool = False) -> JobStore | None:
+        with _store_lock:
+            if _shared_store[0] is None:
+                if not create and not settings.jobs_db.exists():
+                    return None
+                settings.data_dir.mkdir(parents=True, exist_ok=True)
+                _shared_store[0] = JobStore(settings.jobs_db)
+            return _shared_store[0]
 
     def set_session(resp: JSONResponse, user: str) -> JSONResponse:
         resp.set_cookie(
@@ -190,7 +214,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def library_info() -> dict:
         exists = settings.library_root.exists()
         names = sorted(p.name for p in settings.library_root.iterdir()) if exists else []
-        serving = smb.running()
+        serving = cached("smb", 20.0, smb.running)
         return {
             "path": str(settings.library_root),
             "exists": exists,
@@ -287,8 +311,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         env = settings.env_values()
         store = jobs_store()
         jobs = store.recent() if store else []
-        if store:
-            store.close()
         aria_downloads = []
         try:
             for d in aria().get_all():
@@ -308,8 +330,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log_tail = "\n".join(
                 settings.bot_log.read_text(errors="replace").splitlines()[-50:]
             )
+        # aria2 jobs appear in both lists; count their speed once.
+        aria_gids = {d["gid"] for d in aria_downloads}
         total_speed = sum(d["speed"] for d in aria_downloads) + sum(
-            (j.get("speed") or 0) for j in jobs if j.get("state") == "running")
+            (j.get("speed") or 0) for j in jobs
+            if j.get("state") == "running" and j.get("gid") not in aria_gids)
         speed_history.append({"t": int(time.time()), "speed": total_speed})
         smb_cfg = web_config.load().get("smb") or {}
         share = smb_cfg.get("share") or "library"
@@ -321,21 +346,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "telegram_session": settings.session_ok(),
             "env": {
                 "TG_API_ID": env.get("TG_API_ID", ""),
-                "TG_API_HASH": env.get("TG_API_HASH", ""),
+                "TG_API_HASH_SET": bool(env.get("TG_API_HASH")),
                 "TG_PHONE": env.get("TG_PHONE", ""),
                 "TG_CHANNEL_ID": env.get("TG_CHANNEL_ID", ""),
                 "TG_BOT_TOKEN_SET": bool(env.get("TG_BOT_TOKEN")),
                 "JELLYFIN_URL": env.get("JELLYFIN_URL", ""),
-                "JELLYFIN_KEY": env.get("JELLYFIN_KEY", ""),
+                "JELLYFIN_KEY_SET": bool(env.get("JELLYFIN_KEY")),
                 "ARIA2_SECRET_SET": bool(env.get("ARIA2_SECRET")),
                 "TORRENT_ENGINE": env.get("TORRENT_ENGINE", "aria2"),
                 "QBIT_URL": env.get("QBIT_URL", ""),
                 "QBIT_USERNAME": env.get("QBIT_USERNAME", ""),
                 "QBIT_PASSWORD_SET": bool(env.get("QBIT_PASSWORD")),
             },
-            "jellyfin": jellyfin_mod.status(
-                env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY")
-            ),
+            "jellyfin": cached(
+                f"jellyfin:{env.get('JELLYFIN_URL')}", 20.0,
+                lambda: jellyfin_mod.status(
+                    env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY"))),
             "library": library_info(),
             "smb": {
                 "enabled": bool(smb_cfg.get("enabled")),
@@ -380,10 +406,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError:
             return JSONResponse({"ok": False, "error": "API ID must be a number"},
                                 status_code=400)
+        # Blank hash = keep the saved one (panel never echoes it).
+        api_hash = api_hash.strip() or \
+            settings.env_values().get("TG_API_HASH", "")
+        if not api_hash:
+            return JSONResponse({"ok": False, "error": "API hash required"},
+                                status_code=400)
         if bot.running():
             bot.stop()
         settings.update_env({
-            "TG_API_ID": str(api_id_int), "TG_API_HASH": api_hash.strip(),
+            "TG_API_ID": str(api_id_int), "TG_API_HASH": api_hash,
             "TG_PHONE": phone.strip(),
         })
         old = pending_tg.pop("client", None)
@@ -392,7 +424,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await old.disconnect()
             except Exception as exc:
                 log.debug("Old Telegram login client disconnect: %s", exc)
-        client = TelegramClient(str(settings.session_file), api_id_int, api_hash.strip())
+        client = TelegramClient(str(settings.session_file), api_id_int, api_hash)
         await client.connect()
         try:
             await client.send_code_request(phone.strip())
@@ -507,8 +539,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def save_jellyfin(req: Request, url: str = Form(...), key: str = Form(...)):
         if not authed_user(req):
             return deny()
-        url, key = url.strip().rstrip("/"), key.strip()
+        url = url.strip().rstrip("/")
+        # Blank key = keep the saved one (panel never echoes it).
+        key = key.strip() or settings.env_values().get("JELLYFIN_KEY", "")
         settings.update_env({"JELLYFIN_URL": url, "JELLYFIN_KEY": key})
+        _status_cache.pop(f"jellyfin:{url}", None)
         result = jellyfin_mod.status(url, key)
         return {"ok": result["ok"], "detail": result["detail"]}
 
@@ -569,6 +604,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  action: str = Form("save")):
         if not authed_user(req):
             return deny()
+        _status_cache.pop("smb", None)
         cfg = web_config.load()
         smb_cfg = cfg.setdefault("smb", {})
         smb_cfg["share"] = sanitise_name(share.strip(), "library")
@@ -603,26 +639,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 status_code=400)
         dest = settings.folder_path(folder)
         dest.mkdir(parents=True, exist_ok=True)
-        kind = (
-            "magnet" if url.startswith("magnet:")
-            else "http" if url.startswith(("http://", "https://"))
-            else None
-        )
+        kind = classify_url(url)  # magnet | gdrive | http | None
         if kind is None:
             return JSONResponse(
                 {"ok": False, "error": "Need a magnet: or http(s) URL"},
                 status_code=400,
             )
-        store = jobs_store()
-        if store is None:
-            store = JobStore(settings.jobs_db)
+        store = jobs_store(create=True)
+        assert store is not None
         try:
             meta = {"type": kind, "url": url, "chat_id": 0, "msg_id": 0}
             job_id = store.enqueue(meta, str(dest))
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        finally:
-            store.close()
         if job_id is None:
             return JSONResponse(
                 {"ok": False, "error": "This download is already active"},
@@ -638,11 +667,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = jobs_store()
         if store is None:
             return JSONResponse({"ok": False, "error": "No jobs"}, status_code=404)
-        try:
-            job = store.get(job_id)
-            meta = store.request_cancel(job_id)
-        finally:
-            store.close()
+        job = store.get(job_id)
+        meta = store.request_cancel(job_id)
         if meta is None:
             return JSONResponse(
                 {"ok": False, "error": "Job not found or already finished"},
@@ -747,20 +773,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if store is None:
             return JSONResponse({"ok": False, "error": "No jobs"},
                                 status_code=404)
-        try:
-            job = store.get(job_id)
-            if job is None or job["state"] not in (
-                    "pending", "running", "cancel-requested"):
-                return JSONResponse(
-                    {"ok": False,
-                     "error": "Job not found or already finished"},
-                    status_code=404)
-            store.patch_meta(job_id, paused=(action == "pause"))
-            gid = (job.get("meta") or {}).get("gid")
-            qbit_hash = (job.get("meta") or {}).get("qbit_hash")
-        finally:
-            store.close()
-        if qbit_hash and re.fullmatch(r"[0-9a-fA-F]{40}", str(qbit_hash)):
+        job = store.get(job_id)
+        if job is None or job["state"] not in (
+                "pending", "running", "cancel-requested"):
+            return JSONResponse(
+                {"ok": False,
+                 "error": "Job not found or already finished"},
+                status_code=404)
+        store.patch_meta(job_id, paused=(action == "pause"))
+        gid = (job.get("meta") or {}).get("gid")
+        qbit_hash = (job.get("meta") or {}).get("qbit_hash")
+        # v1 infohash is 40 hex, v2 is 64: accept both.
+        if qbit_hash and re.fullmatch(r"[0-9a-fA-F]{40,64}", str(qbit_hash)):
             try:
                 client = qbit()
                 if client is not None:

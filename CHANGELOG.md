@@ -4,6 +4,46 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.3] - 2026-12-29
+
+### Fixed
+- External review (Gemini) verified point by point; real findings
+  fixed: panel no longer echoes TG_API_HASH / JELLYFIN_KEY in
+  /api/state (blank field on save keeps the saved secret, inputs are
+  password fields), "cancel foo" typo no longer cancels the latest
+  job, already-clean filenames count as renamed (qBittorrent
+  completion), MKV audio/subtitle numbering uses separate counters,
+  add_torrent_file adopts on HTTP 409 like magnets, expired torrent
+  GID re-downloads the attachment instead of crashing, gdown honours
+  panel pause (SIGSTOP), Telegram/GDrive completions patch final
+  progress metadata, panel card renders are serialised with a lock,
+  adopt the tapped card after restart, resend if deleted, and are
+  never auto-deleted; dead Telethon callback handler removed,
+  Bot API poll task cancelled on shutdown.
+- Blocking work (rename, Jellyfin refresh, cancel cleanup, pause
+  nudges) moved off the event loop with asyncio.to_thread; one
+  shared thread-safe JobStore in the panel; Jellyfin/SMB status
+  probes cached 20 s; aria2 speed no longer double-counted in
+  /api/state or Overview; Overview live list includes non-aria2
+  jobs; chat-picker checkbox double-toggle fixed; panel /api/add
+  queues Drive links as gdrive; qBittorrent v2 (64-hex) hashes
+  accepted for panel pause/resume.
+- Ops: entrypoint reads panel-saved ARIA2_SECRET from /data/.env,
+  lan-lock.sh inserts the panel DROP before Docker's RETURN (LAN
+  ACCEPTs above it), update.sh version compare is prerelease-aware,
+  compose JELLYFIN_URL is env-overridable, unused cifs-utils /
+  python-dotenv / tgcrypto dropped, pyproject version synced,
+  QBIT_DOWNLOADS_ROOT added to panel env keys, test __main__ blocks
+  moved to file end.
+- Downloads land in per-job staging
+  (library/.pulse-staging/<folder>/job-<id>, same filesystem,
+  outside every Jellyfin-scanned folder) and only the renamed,
+  MKV-cleaned folder is moved into the library on completion, so a
+  Jellyfin refresh can never scan another job's ugly partial into
+  Recently Added. Legacy in-flight jobs (partials in dest) are
+  migrated/handled on completion and cancel. 140 tests pass; ruff
+  findings unchanged from the pre-existing baseline.
+
 ## [2.7.2] - 2026-12-28
 
 ### Fixed

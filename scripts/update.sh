@@ -59,12 +59,17 @@ data = json.load(sys.stdin)
 print("{}\t{}".format(data.get("tag_name", ""), data.get("tarball_url", "")))'
 }
 
-version_gt() { # true if $1 > $2 (semver-ish)
+version_gt() { # true if $1 > $2 (SemVer-ish, prerelease-aware)
   python3 -c '
 import sys
 def parse(v):
-    return tuple(int("".join(c for c in p if c.isdigit()) or 0)
-                 for p in v.lstrip("vV").split("."))
+    core, _, pre = v.strip().lstrip("vV").partition("-")
+    parts = [int("".join(c for c in p if c.isdigit()) or 0) for p in core.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    pre_key = (1,) if not pre else (0, tuple(
+        (0, int(x)) if x.isdigit() else (1, x) for x in pre.split(".")))
+    return (*parts, pre_key)
 sys.exit(0 if parse(sys.argv[1]) > parse(sys.argv[2]) else 1)' "$1" "$2"
 }
 

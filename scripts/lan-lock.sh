@@ -70,11 +70,13 @@ if have iptables; then
   # DOCKER-USER exists when Docker is running; create if absent.
   iptables -N DOCKER-USER 2>/dev/null || true
   echo "IPv4 DOCKER-USER:"
-  # Allow LAN first (inserted at top, evaluated before the DROP).
+  # Insert DROP at the top first (before Docker's RETURN, which an
+  # appended DROP would sit behind and never reach), then insert
+  # the LAN ACCEPT rules above it so LAN still gets in.
+  ensure_rule iptables DOCKER-USER I -p tcp --dport "$PORT" -j DROP
   for net in "${LAN_NETS[@]}"; do
     ensure_rule iptables DOCKER-USER I -p tcp --dport "$PORT" -s "$net" -j ACCEPT
   done
-  ensure_rule iptables DOCKER-USER A -p tcp --dport "$PORT" -j DROP
   # Torrent peer port: inbound IPv4 allowed (router forwards 51413 to
   # this host for faster peer connections). This is the ONLY port
   # opened beyond the LAN, and only to the torrent client.
