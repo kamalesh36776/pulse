@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import logging
 import re
+import secrets
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -98,8 +99,38 @@ def truncate_filename(name: str, max_bytes: int = MAX_FILENAME_BYTES) -> str:
     if budget < 1:  # suffix+ext alone overflow: drop the suffix
         suffix, budget = "", max_bytes - len(ext.encode("utf-8"))
     cut = title.encode("utf-8")[:budget].decode("utf-8", "ignore")
-    cut = cut.strip(" ._-\t") or f"download_{int(time.time())}"
+    if not cut.strip(" ._-\t"):
+        # Unique per call: two same-second fallbacks must not collide.
+        cut = f"download_{int(time.time())}_{secrets.token_hex(3)}"
+        cut = cut.encode("utf-8")[:max(1, budget)].decode("utf-8", "ignore")
+    else:
+        cut = cut.strip(" ._-\t")
     return cut + suffix + ext
+
+
+def collision_free_path(dst: Path, limit: int = 1000) -> Path:
+    """First free ``name (2).ext`` / ``(3)`` ... variant of ``dst``.
+
+    Capped loop, and the counter is guaranteed to survive truncation:
+    with a near-245-byte stem, truncate_filename can drop the
+    `` (n)`` suffix (budget overflow), which would reproduce an
+    existing name forever. In that case the stem is shortened
+    explicitly so the counter always fits.
+    """
+    if not dst.exists():
+        return dst
+    for index in range(2, limit):
+        cand_name = truncate_filename(f"{dst.stem} ({index}){dst.suffix}")
+        if cand_name == dst.name or f"({index})" not in cand_name:
+            tail = f" ({index}){dst.suffix}"
+            keep = MAX_FILENAME_BYTES - len(tail.encode("utf-8"))
+            stem = dst.stem.encode("utf-8")[:max(1, keep)].decode(
+                "utf-8", "ignore").strip(" ._-\t") or "download"
+            cand_name = stem + tail
+        cand = dst.with_name(cand_name)
+        if not cand.exists():
+            return cand
+    raise FileExistsError(f"No free collision name for {dst} in {limit} tries")
 
 
 def smart_rename(raw: str | None) -> str:
@@ -114,7 +145,7 @@ def smart_rename(raw: str | None) -> str:
     """
     basename = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not basename or basename in (".", ".."):
-        return f"download_{int(time.time())}"
+        return f"download_{int(time.time())}_{secrets.token_hex(3)}"
 
     ext_match = MEDIA_EXT_RE.search(basename)
     ext = ext_match.group(0).lower() if ext_match else Path(basename).suffix.lower()
@@ -312,13 +343,7 @@ def rename_media_files(paths: Iterable[str | Path], dest: str | Path) -> list[st
                 clean_mkv_titles(target)
                 continue
             if target.exists():
-                base, ext = target.stem, target.suffix
-                index = 2
-                while target.with_name(truncate_filename(
-                        f"{base} ({index}){ext}")).exists():
-                    index += 1
-                target = target.with_name(
-                    truncate_filename(f"{base} ({index}){ext}"))
+                target = collision_free_path(target)
             path.rename(target)
             for sub_ext in (".srt", ".ass", ".vtt", ".sub"):
                 # Escape glob metachars: a stem like "Show [1080p]..."

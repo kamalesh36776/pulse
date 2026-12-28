@@ -152,6 +152,9 @@ def ensure_aria2_daemon(settings, secret: str) -> bool:
         return False
     if not secret:
         log.warning("ARIA2_SECRET is empty — aria2 RPC is unauthenticated on localhost")
+    elif len(secret) < 16 or secret.startswith("change-me"):
+        log.warning("ARIA2_SECRET is short/placeholder — use a long "
+                    "random string (RPC is localhost-only, but still)")
 
     log_dir: Path = settings.log_dir
     log_dir.mkdir(parents=True, exist_ok=True)

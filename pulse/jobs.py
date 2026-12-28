@@ -297,6 +297,21 @@ class JobStore:
         """Finalize orphaned cancellation requests without touching active jobs."""
         ids = sorted(exclude_ids or ())
         with self._lock:
+            # Cheap SELECT gate: the worker calls this every loop
+            # iteration, and an UPDATE+commit with nothing to do is
+            # a pointless WAL write every second.
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                pending = self._db.execute(
+                    f"SELECT 1 FROM jobs WHERE state='cancel-requested' "
+                    f"AND id NOT IN ({placeholders}) LIMIT 1", ids,
+                ).fetchone()
+            else:
+                pending = self._db.execute(
+                    "SELECT 1 FROM jobs WHERE state='cancel-requested' "
+                    "LIMIT 1").fetchone()
+            if not pending:
+                return 0
             if ids:
                 placeholders = ",".join("?" for _ in ids)
                 cur = self._db.execute(

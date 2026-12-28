@@ -1,8 +1,11 @@
 """Samba share management for the library (panel-controlled).
 
-Runs smbd inside the container (needs the samba package + SYS_ADMIN,
-both provided by the shipped Dockerfile/compose). Share/user names are
-sanitised; all subprocess calls use argument lists.
+Pulse uses the host's existing Samba server and never spawns a
+competing smbd (the image ships no samba package and the container
+is not privileged); a managed in-container smbd only runs when
+PULSE_SMB_MANAGED=true on a custom image that provides it.
+Share/user names are sanitised; all subprocess calls use
+argument lists.
 """
 
 from __future__ import annotations

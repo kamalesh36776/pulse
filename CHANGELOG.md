@@ -4,6 +4,29 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.4] - 2026-12-29
+
+### Fixed
+- Reviewer pass on 2.8.3: cancel cleanup validates the staging
+  path resolves inside a real .pulse-staging tree before deleting
+  (".." segments and symlinks refused, partial deletion under a
+  bogus staging root blocked too). Collision naming is a shared
+  capped helper (finalize/rename/gdown): the (2)/(3) counter can
+  no longer be truncated away into an infinite loop on near-limit
+  filenames, and same-second fallback names are unique.
+  entrypoint probes the aria2 RPC port instead of trusting pgrep
+  alone and warns on short/placeholder ARIA2_SECRET (bot safety
+  net warns too). Telegram login connect failures disconnect the
+  half-open client and return an error instead of leaking/500.
+  finalize_cancel_requests SELECT-gates its UPDATE so the worker
+  loop stops writing to the WAL every second. Unknown-size
+  Telegram downloads never write a resume sidecar (sequential
+  fallback restarts from zero, documented). Panel card transient
+  edit failures retry once instead of leaving a stale card.
+  scrypt verify floor raised to the issued n=2**14 (legacy hashes
+  were always 2**14, so no real login breaks). smb.py docstring
+  corrected (host Samba, no privileged container).
+
 ## [2.8.3] - 2026-12-29
 
 ### Fixed

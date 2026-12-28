@@ -556,11 +556,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 log.debug("Old Telegram login client disconnect: %s", exc)
         client = TelegramClient(str(settings.session_file), api_id_int, api_hash)
-        await client.connect()
         try:
+            await client.connect()
             await client.send_code_request(phone.strip())
         except Exception as exc:
-            await client.disconnect()
+            # Connect can fail too (network/Telegram down): never
+            # leak the half-open client or 500 the route.
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         pending_tg["client"] = client
         pending_tg["phone"] = phone.strip()
@@ -589,7 +594,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {"ok": False, "error": "Save API ID/hash and send a code first"},
                     status_code=400,
                 )
-            await client.connect()
+            try:
+                await client.connect()
+            except Exception as exc:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                return JSONResponse({"ok": False, "error": str(exc)},
+                                    status_code=400)
             pending_tg["client"] = client
         try:
             if not await client.is_user_authorized():

@@ -49,7 +49,11 @@ def verify_password(password: str, stored: str) -> bool:
         if parts[0] == "scrypt" and len(parts) == 6:
             n, r, p_ = int(parts[1]), int(parts[2]), int(parts[3])
             # Sanity-bound stored params against a tampered web.json.
-            if not (2**10 <= n <= 2**20 and 1 <= r <= 32 and 1 <= p_ <= 16):
+            # Floor is the issued strength: Pulse has only ever
+            # written n=2**14 (legacy format too), so a weaker
+            # stored n is tampering, never a real old hash.
+            if not (SCRYPT_N <= n <= 2**20 and 1 <= r <= 32
+                    and 1 <= p_ <= 16):
                 return False
             salt, hash_hex = bytes.fromhex(parts[4]), parts[5]
         elif len(parts) == 2:  # legacy format, params were fixed

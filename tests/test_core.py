@@ -2676,5 +2676,140 @@ class Test282ReviewerFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("qbitActions(q)", js)
 
 
+class Test284ReviewerFixes(unittest.IsolatedAsyncioTestCase):
+    def test_staging_cleanup_refuses_dotdot_escape(self):
+        from pulse.downloaders import cleanup_cancelled_job
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            victim = Path(tmp) / "victim" / "job-1"
+            victim.mkdir(parents=True)
+            (victim / "keep.mkv").write_bytes(b"x")
+            evil = str(Path(tmp) / ".pulse-staging" / ".." / "victim" / "job-1")
+            cleanup_cancelled_job(None, str(dest), {"staging": evil})
+            self.assertTrue((victim / "keep.mkv").exists())
+            # Symlink inside staging pointing out is refused too.
+            staging_root = Path(tmp) / ".pulse-staging" / "movies"
+            staging_root.mkdir(parents=True)
+            (staging_root / "job-2").symlink_to(
+                victim, target_is_directory=True)
+            cleanup_cancelled_job(
+                None, str(dest), {"staging": str(staging_root / "job-2")})
+            self.assertTrue((victim / "keep.mkv").exists())
+            # Legit staging still cleaned.
+            legit = staging_root / "job-3"
+            legit.mkdir()
+            (legit / "partial.mkv").write_bytes(b"x")
+            cleanup_cancelled_job(None, str(dest), {"staging": str(legit)})
+            self.assertFalse(legit.exists())
+
+    def test_collision_free_long_stem_keeps_counter_and_caps(self):
+        from pulse.rename import collision_free_path, truncate_filename
+        with tempfile.TemporaryDirectory() as tmp:
+            long_name = "A" * 240 + ".mkv"
+            dst = Path(tmp) / long_name
+            dst.write_bytes(b"a")
+            cand = collision_free_path(dst)
+            self.assertNotEqual(cand.name, dst.name)
+            self.assertIn("(2)", cand.name)
+            self.assertLessEqual(len(cand.name.encode()), 245)
+            cand.write_bytes(b"b")
+            cand3 = collision_free_path(dst)
+            self.assertIn("(3)", cand3.name)
+            cand3.write_bytes(b"c")
+            # Cap: no infinite loop when every candidate exists.
+            with self.assertRaises(FileExistsError):
+                collision_free_path(dst, limit=4)
+            # Same-second fallback names are unique.
+            names = {truncate_filename("." * 300 + ".mkv")
+                     for _ in range(5)}
+            self.assertGreater(len(names), 1)
+
+    def test_scrypt_weak_stored_params_rejected(self):
+        import hashlib as _h
+        salt = bytes.fromhex("00" * 16)
+        weak = _h.scrypt(b"hunter2", salt=salt, n=2**10, r=8, p=1).hex()
+        stored = f"scrypt$1024$8$1${salt.hex()}${weak}"
+        self.assertFalse(verify_password("hunter2", stored))
+        # Issued strength still verifies.
+        self.assertTrue(verify_password("hunter2", hash_password("hunter2")))
+
+    def test_finalize_cancel_requests_noop_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "jobs.db")
+            jid = store.enqueue({"type": "http", "url": "https://e/x"}, tmp)
+            changes = store._db.total_changes
+            self.assertEqual(store.finalize_cancel_requests(), 0)
+            self.assertEqual(store._db.total_changes, changes)
+            store.set_state(jid, "cancel-requested")
+            self.assertEqual(store.finalize_cancel_requests({jid}), 0)
+            self.assertEqual(store.finalize_cancel_requests(), 1)
+            self.assertEqual(store.get_state(jid), "cancelled")
+
+    async def test_panel_edit_transient_failure_retries_once(self):
+        from pulse.bot import BotService
+        svc = BotService.__new__(BotService)
+        svc._panel_jobs = {}
+        svc._panel_lock = __import__("asyncio").Lock()
+        svc.bot_token = None
+        calls = []
+        class Msg:
+            async def edit(self, text, parse_mode=None, buttons=None):
+                calls.append(text)
+                if len(calls) == 1:
+                    raise RuntimeError("network blip")
+        svc._panel_msg = Msg()
+        with mock.patch("pulse.bot.asyncio.sleep",
+                        new=mock.AsyncMock()) as sleep:
+            await svc._render_panel(force=True)
+        self.assertEqual(len(calls), 2)
+        sleep.assert_awaited()
+
+    async def test_file_dl_unknown_size_writes_no_sidecar(self):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import JobContext, file_dl
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            dest.mkdir()
+            store = SimpleNamespace(
+                patch_meta=lambda *a, **k: None,
+                set_state=lambda *a, **k: None, get=lambda i: None,
+                get_state=lambda i: "running")
+            document = SimpleNamespace(
+                size=0, id=1, access_hash=2,
+                attributes=[SimpleNamespace(file_name="Movie.mkv")])
+            event = SimpleNamespace(id=5, document=document)
+            async def reply(ev, text):
+                return SimpleNamespace(id=9)
+            async def edit(*a, **k):
+                return None
+            class Tg:
+                async def iter_download(self, doc, request_size=None):
+                    yield b"x" * 100
+                    raise __import__("asyncio").CancelledError()
+            ctx = JobContext(
+                job_id=4, event=event, dest=str(dest), meta={},
+                settings=SimpleNamespace(
+                    library_root=Path(tmp), data_dir=Path(tmp),
+                    ui_secs=10**12, min_free_gb=0),
+                store=store, aria=None, tg=Tg(), active={},
+                reply=reply, edit=edit)
+            with self.assertRaises(__import__("asyncio").CancelledError):
+                await file_dl(ctx)
+            staging = ctx.staging_dir
+            self.assertTrue((staging / "Movie.mkv.part").exists())
+            self.assertFalse((staging / "Movie.mkv.part.json").exists())
+
+    def test_entrypoint_aria2_probe_and_secret_warn(self):
+        script = (Path(__file__).resolve().parent.parent
+                  / "entrypoint.sh").read_text()
+        self.assertIn("aria2_rpc_up", script)
+        self.assertIn("ARIA2_SECRET is short/placeholder", script)
+        smb = (Path(__file__).resolve().parent.parent
+               / "pulse" / "smb.py").read_text()
+        self.assertNotIn("needs the samba package + SYS_ADMIN", smb)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,13 @@ from typing import Any
 from . import jellyfin as jellyfin_mod
 from .format import bar, card, eta_str, human_size, md_escape
 from .qbittorrent import client_from_env, engine_from_env, magnet_infohash
-from .rename import rename_media_files, safe_join, smart_rename, truncate_filename
+from .rename import (
+    collision_free_path,
+    rename_media_files,
+    safe_join,
+    smart_rename,
+    truncate_filename,
+)
 
 log = logging.getLogger(__name__)
 
@@ -354,6 +360,24 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
     """
     removed = 0
     staging = (meta or {}).get("staging")
+    if staging:
+        # meta is partly caller/download-derived: never rmtree (or
+        # delete partials under) a staging path that resolves
+        # outside a real .pulse-staging tree. ".." segments and
+        # symlinks are resolved before the check. Legit staging is
+        # <library>/.pulse-staging/<folder>/job-<id>; dest is
+        # <library>/<folder> (or the library root from aria_ctrl).
+        staging_path = Path(str(staging)).resolve()
+        dest_path = Path(dest).resolve()
+        roots = (dest_path.parent / ".pulse-staging",
+                 dest_path / ".pulse-staging")
+        if not (staging_path.name.startswith("job-")
+                and any(staging_path.is_relative_to(r) for r in roots)):
+            log.warning("Refusing to clean staging outside "
+                        ".pulse-staging: %s", staging_path)
+            staging = None
+        else:
+            staging = str(staging_path)
     had_engine_job = bool((meta or {}).get("qbit_hash")
                           or (meta or {}).get("gid"))
     infohash = (meta or {}).get("qbit_hash")
@@ -412,11 +436,9 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
             removed += _delete_partial_files(
                 [part, part.with_name(part.name + ".json")], root)
     if staging:
-        # Whole per-job staging tree is ours; clear it on cancel.
-        staging_path = Path(str(staging))
-        if staging_path.name.startswith("job-") and \
-                ".pulse-staging" in staging_path.parts:
-            shutil.rmtree(staging_path, ignore_errors=True)
+        # Whole per-job staging tree is ours (validated above);
+        # clear it on cancel.
+        shutil.rmtree(staging, ignore_errors=True)
     if env and (removed or had_engine_job):
         # Partials may already be gone (watcher cleaned first) while
         # Jellyfin still holds the ghost entry; debounce coalesces.
@@ -438,16 +460,7 @@ def finalize_to_library(ctx: JobContext, paths: list,
     staging = ctx.ensure_staging()
     dest = Path(ctx.dest)
 
-    def collision_free(dst: Path) -> Path:
-        if not dst.exists():
-            return dst
-        index = 2
-        while True:
-            cand = dst.with_name(truncate_filename(
-                f"{dst.stem} ({index}){dst.suffix}"))
-            if not cand.exists():
-                return cand
-            index += 1
+    collision_free = collision_free_path  # capped, truncation-safe
     dest.mkdir(parents=True, exist_ok=True)
     staged: list[str] = []
     for item in paths or []:
@@ -1242,12 +1255,7 @@ async def gdrive_dl(ctx: JobContext) -> None:
                 target = staging / path.relative_to(tmp_dir)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
-                    index = 2
-                    while target.with_name(truncate_filename(
-                            f"{target.stem} ({index}){target.suffix}")).exists():
-                        index += 1
-                    target = target.with_name(truncate_filename(
-                        f"{target.stem} ({index}){target.suffix}"))
+                    target = collision_free_path(target)
                 shutil.move(str(path), str(target))
                 moved.append(target)
             await asyncio.to_thread(finalize_to_library, ctx, moved)
@@ -1410,13 +1418,21 @@ async def file_dl(ctx: JobContext) -> None:
     last_sidecar_save = 0.0
     chunks_since_save = 0
 
+    known_total = total  # 0 = unknown size (sequential fallback)
+
     def save_sidecar(force: bool = False) -> None:
         """Persist the bitmap, throttled: rewriting the full sidecar
         after every 512 KiB chunk is O(n^2) on a large file. A kill
         inside the throttle window only under-claims chunks (they
-        re-download), never over-claims. Pause/cancel/error force."""
+        re-download), never over-claims. Pause/cancel/error force.
+
+        Unknown-size downloads never write a sidecar: the sequential
+        fallback reassigns ``total`` to bytes-so-far, so a sidecar
+        would record a partial total with an empty bitmap and be
+        discarded on resume anyway. Those restart from zero (the
+        .part prefix cannot be trusted without a known total)."""
         nonlocal last_sidecar_save, chunks_since_save
-        if not total:
+        if not known_total or len(done) != n_chunks:
             return
         chunks_since_save += 1
         now = time.time()
@@ -1535,7 +1551,8 @@ async def file_dl(ctx: JobContext) -> None:
             await _run_segments(segment, plan)
             if not all(done):
                 raise RuntimeError("Download incomplete: missing chunks")
-        else:  # unknown size: sequential fallback
+        else:  # unknown size: sequential fallback (no sidecar/resume;
+            # total tracks bytes-so-far only for the final size report)
             async for chunk in ctx.tg.iter_download(
                     event.document, request_size=TG_CHUNK_SIZE):
                 if ctx.cancelled():

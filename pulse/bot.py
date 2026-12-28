@@ -345,6 +345,24 @@ class BotService:
                     except Exception:
                         pass
                     return
+                if msg is not None:
+                    # Transient edit failure (network blip): retry
+                    # the same edit once after a beat instead of
+                    # leaving a stale card until the next render.
+                    # Never post a second card here — that would
+                    # double-post on rate limits.
+                    await asyncio.sleep(2)
+                    try:
+                        await msg.edit(text, parse_mode="md",
+                                       buttons=buttons)
+                        self._panel_last_render = time.time()
+                        return
+                    except Exception as exc2:
+                        if "message is not modified" in str(exc2).lower():
+                            return
+                        log.warning("Panel card render retry failed "
+                                    "(%s)", exc2)
+                        return
                 log.warning("Panel card render failed (%s); text fallback", exc)
                 if msg is None:
                     try:

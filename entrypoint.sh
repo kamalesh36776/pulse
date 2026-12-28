@@ -28,9 +28,33 @@ for f in "$DATA/telegram.session" "$DATA/telegram.session-journal" \
   [[ -f "$f" ]] && chmod 600 "$f" || true
 done
 
+# Warn (never block) on a weak/placeholder RPC secret.
+if [[ -z "$ARIA2_SECRET" ]]; then
+  echo "WARNING: ARIA2_SECRET is empty - aria2 RPC unauthenticated on localhost" >&2
+elif [[ ${#ARIA2_SECRET} -lt 16 || "$ARIA2_SECRET" == change-me* ]]; then
+  echo "WARNING: ARIA2_SECRET is short/placeholder - use a long random string" >&2
+fi
+
 # aria2 RPC listens on localhost inside the container only; it is never
 # published to the host (see compose.yaml — no 6800 port mapping).
-if ! pgrep -x aria2c >/dev/null 2>&1; then
+# A bare pgrep can match a wedged/shutting-down aria2c that is not
+# answering RPC; probe the port and wait briefly before deciding.
+aria2_rpc_up() {
+  python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) == 0 else 1)" "$ARIA2_PORT" 2>/dev/null
+}
+ARIA2_RUNNING=0
+if pgrep -x aria2c >/dev/null 2>&1; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if aria2_rpc_up; then ARIA2_RUNNING=1; break; fi
+    pgrep -x aria2c >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  if [[ "$ARIA2_RUNNING" -eq 0 ]] && pgrep -x aria2c >/dev/null 2>&1; then
+    echo "WARNING: aria2c process exists but RPC port $ARIA2_PORT not answering; not starting a second daemon (port conflict) - bot safety net will retry" >&2
+    ARIA2_RUNNING=1
+  fi
+fi
+if [[ "$ARIA2_RUNNING" -eq 0 ]]; then
   ARIA2_ARGS=(
     --enable-rpc
     --rpc-listen-port="${ARIA2_PORT}"
