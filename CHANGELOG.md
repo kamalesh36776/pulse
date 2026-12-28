@@ -6,6 +6,30 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-28
+
+### Fixed
+- Cancelling a download now refreshes the Jellyfin library after
+  partial files are deleted. Pre-allocated partials sit in the
+  library folder while downloading and Jellyfin may scan them in;
+  deleting them without a rescan left ghost entries in Recently
+  Added. Covers aria2, qBittorrent, Telegram, Drive and HTTP jobs
+  from Telegram and panel cancel paths, coalesced so multiple
+  cleanups of the same job trigger one refresh. Shutdown/restart
+  (partials kept for resume) does not refresh, and a refresh
+  failure never breaks the cancel. Failed jobs keep their
+  partials for retry, so no refresh is needed there.
+
+- Hybrid v1+v2 magnet re-attach: qBittorrent's hash is the
+  truncated v2 hash while the magnet carries the v1 infohash, so
+  restart re-attach missed and re-add returned HTTP 409 (live,
+  jobs 29-31). Lookup now matches hash/infohash_v1/infohash_v2 and
+  control calls use qBittorrent's resolved hash; a 409 on add is
+  treated as already-present.
+
+112 tests pass (6 new: cancel refresh debounced to once, no-env /
+refresh-failure safety, shutdown does not refresh, hybrid hash).
+
 ## [2.6.0] - 2026-12-28
 
 ### Added

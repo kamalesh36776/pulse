@@ -184,15 +184,32 @@ class QBittorrent:
         torrent with that hash exists but is NOT Pulse's)."""
         if not infohash:
             return None
+        want = infohash.lower()
         for torrent in self.list_pulse():
-            if str(torrent.get("hash", "")).lower() == infohash.lower():
+            # Hybrid v1+v2 torrents: qBittorrent's "hash" is the
+            # truncated v2 hash, while the magnet carries the v1
+            # infohash. Match any of the three forms or restart
+            # re-attach misses and re-add 409s (live, jobs 29-31).
+            forms = [str(torrent.get(k, "")).lower()
+                     for k in ("hash", "infohash_v1", "infohash_v2")]
+            if want in forms or any(
+                    f and (f.startswith(want) or want.startswith(f))
+                    for f in forms):
                 return torrent
         return None
 
+    def _resolved(self, infohash: str) -> str:
+        """qBittorrent's own hash for API calls (may differ from the
+        magnet's v1 infohash on hybrid torrents)."""
+        torrent = self._guarded(infohash)
+        return str(torrent.get("hash") or infohash)
+
     def files(self, infohash: str) -> list[dict]:
-        if self.get(infohash) is None:
+        torrent = self.get(infohash)
+        if torrent is None:
             return []
-        out = self._call(f"/torrents/files?hash={infohash}")
+        resolved = str(torrent.get("hash") or infohash)
+        out = self._call(f"/torrents/files?hash={resolved}")
         try:
             return json.loads(out or b"[]")
         except ValueError:
@@ -208,12 +225,20 @@ class QBittorrent:
 
     def add_magnet(self, url: str, save_path: str, job_id: int) -> str:
         self.ensure_category()
+        try:
+            self._add_magnet(url, save_path, job_id)
+        except QBittorrentError as exc:
+            if "HTTP 409" not in str(exc):
+                raise
+            # Already in qBittorrent (restart re-attach race).
+        return magnet_infohash(url) or ""
+
+    def _add_magnet(self, url: str, save_path: str, job_id: int) -> None:
         self._call("/torrents/add", {
             "urls": url, "category": CATEGORY, "savepath": save_path,
             "tags": f"pulse-job-{job_id}", "paused": "false",
             "autoTMM": "false",
         })
-        return magnet_infohash(url) or ""
 
     def add_torrent_file(self, path: str | Path, save_path: str,
                          job_id: int) -> str:
@@ -227,17 +252,14 @@ class QBittorrent:
         return torrent_infohash(data) or ""
 
     def pause(self, infohash: str) -> None:
-        self._guarded(infohash)
-        self._call("/torrents/pause", {"hashes": infohash})
+        self._call("/torrents/pause", {"hashes": self._resolved(infohash)})
 
     def resume(self, infohash: str) -> None:
-        self._guarded(infohash)
-        self._call("/torrents/resume", {"hashes": infohash})
+        self._call("/torrents/resume", {"hashes": self._resolved(infohash)})
 
     def delete(self, infohash: str, delete_files: bool = False) -> None:
-        self._guarded(infohash)
         self._call("/torrents/delete", {
-            "hashes": infohash,
+            "hashes": self._resolved(infohash),
             "deleteFiles": "true" if delete_files else "false",
         })
 

@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -214,6 +215,40 @@ class JobContext:
             self.env.get("JELLYFIN_URL"), self.env.get("JELLYFIN_KEY")
         )
 
+    def refresh_jellyfin_after_cancel(self) -> None:
+        refresh_jellyfin_after_cancel(self.env)
+
+
+_cancel_refresh_lock = threading.Lock()
+_last_cancel_refresh = 0.0
+CANCEL_REFRESH_DEBOUNCE_SECS = 15.0
+
+
+def refresh_jellyfin_after_cancel(env: dict | None) -> bool:
+    """Refresh Jellyfin after cancel cleanup, coalesced + never raises.
+
+    Pre-allocated partials (aria2 falloc, qBittorrent) sit in the
+    library folder while downloading, so Jellyfin may have scanned
+    them in; deleting them without a rescan leaves ghost entries in
+    Recently Added. Bot watcher, bot cancel fallback and panel
+    cancel can all clean up the same job within seconds, so calls
+    inside the debounce window collapse into one refresh.
+    """
+    global _last_cancel_refresh
+    if not env:
+        return False
+    now = time.monotonic()
+    with _cancel_refresh_lock:
+        if now - _last_cancel_refresh < CANCEL_REFRESH_DEBOUNCE_SECS:
+            return False
+        _last_cancel_refresh = now
+    try:
+        return jellyfin_mod.refresh_library(
+            env.get("JELLYFIN_URL"), env.get("JELLYFIN_KEY"))
+    except Exception as exc:  # refresh must never break a cancel
+        log.warning("Jellyfin refresh after cancel failed: %s", exc)
+        return False
+
 
 def check_disk(dest: str, min_free_gb: int) -> None:
     """Refuse to start when the destination volume is nearly full."""
@@ -252,7 +287,8 @@ def _delete_partial_files(paths, dest: str) -> int:
 
 
 def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
-                          qbit: Any = None) -> int:
+                          qbit: Any = None,
+                          env: dict | None = None) -> int:
     """Delete a user-cancelled job's partials, whatever stage it died at.
 
     Covers the windows the downloaders' own cleanup cannot reach:
@@ -263,6 +299,8 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
     which is how partials used to survive cancellation. Idempotent.
     """
     removed = 0
+    had_engine_job = bool((meta or {}).get("qbit_hash")
+                          or (meta or {}).get("gid"))
     infohash = (meta or {}).get("qbit_hash")
     if infohash and qbit is not None:
         # Category-guarded inside the client: a non-Pulse torrent
@@ -278,6 +316,11 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
             log.debug("qBittorrent delete during cancel cleanup: %s", exc)
         removed += _delete_partial_files(paths, dest)
     gid = (meta or {}).get("gid")
+    if gid and aria is None:
+        # aria2 unreachable: persisted paths still let us clear
+        # partials (and the Jellyfin ghost) instead of stranding them.
+        removed += _delete_partial_files(
+            list(meta.get("files") or []), dest)
     if gid and aria is not None:
         paths = []
         try:
@@ -301,6 +344,10 @@ def cleanup_cancelled_job(aria: Any, dest: str, meta: dict,
         part = Path(dest) / (Path(str(name)).name + ".part")
         removed += _delete_partial_files(
             [part, part.with_name(part.name + ".json")], dest)
+    if env and (removed or had_engine_job):
+        # Partials may already be gone (watcher cleaned first) while
+        # Jellyfin still holds the ghost entry; debounce coalesces.
+        refresh_jellyfin_after_cancel(env)
     return removed
 
 
@@ -474,7 +521,7 @@ async def _watch_aria2(ctx: JobContext, msg: Any, download: Any,
             # known_paths/meta cover a GID already removed externally.
             meta = {**ctx.meta, "gid": gid,
                     "files": known_paths or ctx.meta.get("files") or []}
-            removed = cleanup_cancelled_job(ctx.aria, ctx.dest, meta)
+            removed = cleanup_cancelled_job(ctx.aria, ctx.dest, meta, env=ctx.env)
         else:  # shutdown/restart: keep partials so it resumes
             removed = 0
         log.info("Job #%s cancelled; removed %d partial file(s)",
@@ -627,7 +674,8 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
     except asyncio.CancelledError:
         if ctx.user_cancelled():
             meta = {**ctx.meta, "qbit_hash": infohash}
-            removed = cleanup_cancelled_job(None, ctx.dest, meta, qbit=qbit)
+            removed = cleanup_cancelled_job(None, ctx.dest, meta, qbit=qbit,
+                                        env=ctx.env)
         else:
             removed = 0
         log.info("Job #%s cancelled; removed %d partial file(s)",
@@ -869,6 +917,8 @@ async def gdrive_dl(ctx: JobContext) -> None:
             process.kill()
         except ProcessLookupError:
             pass
+        if ctx.user_cancelled():
+            ctx.refresh_jellyfin_after_cancel()
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [
             f"📂 `{dest_name}`",
             "🧹 Partial files cleared." if ctx.user_cancelled()
@@ -1099,6 +1149,7 @@ async def file_dl(ctx: JobContext) -> None:
         os.close(fd); fd = -1
         if ctx.user_cancelled():
             _delete_partial_files([part, sidecar], ctx.dest)
+            ctx.refresh_jellyfin_after_cancel()
         else:
             save_sidecar(force=True)
         await ctx.edit(msg, card("❌", "Cancelled", ctx.job_id, [

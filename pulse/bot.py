@@ -437,7 +437,7 @@ class BotService:
             if ctx.meta.get(key):
                 merged[key] = ctx.meta[key]
         cleanup_cancelled_job(getattr(self, "aria", None), dest, merged,
-                              qbit=client_from_env(self.env))
+                              qbit=client_from_env(self.env), env=self.env)
 
     async def _run(self, event: Any, dest: str, meta: dict, job_id: int) -> None:
         downloader = DOWNLOADERS.get(meta.get("type", ""))
@@ -744,7 +744,7 @@ class BotService:
                 if info.get("qbit_hash"):
                     meta["qbit_hash"] = info["qbit_hash"]
                 cleanup_cancelled_job(getattr(self, "aria", None), job["dest"], meta,
-                                  qbit=client_from_env(self.env))
+                                  qbit=client_from_env(self.env), env=self.env)
             self.store.set_state(target, "cancelled")
             if not quiet:
                 self._delete_later(await self.reply(

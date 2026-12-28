@@ -653,7 +653,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Doing it in the panel also stops aria2 when the bot is down;
         # the watcher cleanup afterwards is idempotent.
         if job:
-            cleanup_cancelled_job(aria(), job["dest"], meta, qbit=qbit())
+            cleanup_cancelled_job(aria(), job["dest"], meta, qbit=qbit(),
+                                  env=settings.env_values())
         return {"ok": True}
 
     @app.post("/api/aria/{gid}/{action}")
@@ -671,7 +672,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif action == "cancel":
                 # Paths before removal, partials deleted (see above).
                 cleanup_cancelled_job(
-                    client, str(settings.library_root), {"gid": gid})
+                    client, str(settings.library_root), {"gid": gid},
+                    env=settings.env_values())
             else:
                 return JSONResponse({"ok": False, "error": "unknown action"},
                                     status_code=400)

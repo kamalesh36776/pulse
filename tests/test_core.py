@@ -10,6 +10,7 @@ import tempfile
 import threading
 import pathlib
 import unittest
+from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1823,3 +1824,174 @@ class Test260QBittorrent(unittest.TestCase):
             self.assertEqual(adds_before, adds_after)  # re-attached
             self.assertEqual(store.get_state(job_id), "done")
             store.close()
+
+
+class Test261CancelRefresh(unittest.TestCase):
+    """2.6.1: cancel cleanup refreshes Jellyfin (ghost entries)."""
+
+    ENV = {"JELLYFIN_URL": "http://jf:8096", "JELLYFIN_KEY": "k"}
+
+    def setUp(self):
+        import pulse.downloaders as dl
+        dl._last_cancel_refresh = 0.0
+
+    def test_cancel_cleanup_refreshes_once_debounced(self):
+        from pulse import downloaders as dl
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / "Movie.2026.mkv"
+            partial.write_bytes(b"x" * 10)
+            meta = {"type": "magnet", "gid": "abc",
+                    "files": [str(partial)]}
+            with mock.patch.object(
+                    dl.jellyfin_mod, "refresh_library",
+                    return_value=True) as refresh:
+                removed = dl.cleanup_cancelled_job(
+                    None, tmp, meta, env=self.ENV)
+                # Watcher + bot fallback + panel all clean the same
+                # job: still exactly one refresh inside the window.
+                dl.cleanup_cancelled_job(None, tmp, meta, env=self.ENV)
+                dl.refresh_jellyfin_after_cancel(self.ENV)
+            self.assertEqual(removed, 1)
+            self.assertFalse(partial.exists())
+            refresh.assert_called_once_with("http://jf:8096", "k")
+
+    def test_no_env_no_refresh_and_refresh_failure_is_safe(self):
+        from pulse import downloaders as dl
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / "Movie.2026.mkv.part"
+            partial.write_bytes(b"x")
+            meta = {"type": "file", "name": "Movie.2026.mkv"}
+            with mock.patch.object(
+                    dl.jellyfin_mod, "refresh_library") as refresh:
+                dl.cleanup_cancelled_job(None, tmp, meta)  # no env
+            refresh.assert_not_called()
+            partial.write_bytes(b"x")
+            with mock.patch.object(
+                    dl.jellyfin_mod, "refresh_library",
+                    side_effect=RuntimeError("jf down")):
+                # Must not raise: cancel still completes.
+                removed = dl.cleanup_cancelled_job(
+                    None, tmp, meta, env=self.ENV)
+            self.assertGreaterEqual(removed, 1)
+            self.assertFalse(partial.exists())
+
+    def test_shutdown_cancel_does_not_refresh(self):
+        # Watcher cancelled without user flag = shutdown/restart:
+        # partials kept for resume, no refresh, no deletion.
+        import asyncio
+        from types import SimpleNamespace
+
+        from pulse import downloaders as dl
+        from pulse.downloaders import magnet_dl
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "movies"
+                dest.mkdir()
+                partial = dest / "Movie.2024.mkv"
+                partial.write_bytes(b"x" * 100)
+                dl_obj = SimpleNamespace(
+                    gid="abc", has_failed=False, is_removed=False,
+                    is_complete=False, is_metadata=False,
+                    followed_by_ids=[], total_length=10000,
+                    completed_length=100, download_speed=0,
+                    name="Movie.2024.mkv",
+                    files=[SimpleNamespace(path=str(partial))],
+                    error_message="")
+
+                class FakeAria:
+                    def get(self, gid):
+                        return dl_obj
+
+                    def add_magnet(self, url, d):
+                        return dl_obj
+
+                    def pause(self, gid):
+                        pass
+
+                    def resume(self, gid):
+                        pass
+
+                store = SimpleNamespace(
+                    get_state=lambda j: "running",
+                    patch_meta=lambda *a, **k: None,
+                    set_state=lambda *a, **k: None)
+                active = {1: {"paused": False, "cancelled": False,
+                              "gid": "abc"}}
+                settings = Settings(data_dir=Path(tmp),
+                                    library_root=Path(tmp))
+
+                async def reply(event, text):
+                    return object()
+
+                async def edit(msg, text, force=False):
+                    pass
+
+                ctx = dl.JobContext(
+                    job_id=1, event=None, dest=str(dest),
+                    meta={"type": "magnet", "url": "magnet:?x",
+                          "gid": "abc"},
+                    settings=settings, store=store, aria=FakeAria(),
+                    tg=None, active=active, reply=reply, edit=edit,
+                    env=dict(self.ENV))
+                with mock.patch.object(
+                        dl.jellyfin_mod, "refresh_library") as refresh:
+                    task = asyncio.create_task(magnet_dl(ctx))
+                    await asyncio.sleep(0.3)
+                    task.cancel()  # shutdown: no user-cancel flag
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                refresh.assert_not_called()
+                self.assertTrue(partial.exists())
+
+        asyncio.run(run())
+
+
+class Test261HybridHash(unittest.TestCase):
+    def test_get_matches_v1_infohash_of_hybrid_torrent(self):
+        from pulse.qbittorrent import QBittorrent
+        client = QBittorrent("http://qbit:8080")
+        hybrid = {"hash": "9021da46c25d9f80564af374d913ec5f23e60859",
+                  "infohash_v1": "da8bd3bae03d37c07506db8f98ce15063c4b40c1",
+                  "infohash_v2": "9021da46c25d9f80564af374d913ec5f23e608597e145e8fc3132490b69bd8ef",
+                  "category": "pulse", "name": "Hail Mary"}
+        with mock.patch.object(client, "list_pulse",
+                               return_value=[hybrid]):
+            self.assertIs(
+                client.get("da8bd3bae03d37c07506db8f98ce15063c4b40c1"),
+                hybrid)
+            self.assertEqual(
+                client._resolved(
+                    "da8bd3bae03d37c07506db8f98ce15063c4b40c1"),
+                hybrid["hash"])
+            self.assertIsNone(client.get("0" * 40))
+
+
+class Test261Add409Adopt(unittest.TestCase):
+    MAGNET = ("magnet:?xt=urn:btih:da8bd3bae03d37c07506db8f98ce15063c4b40c1"
+              "&xt=urn:btmh:12209021da46c25d9f80564af374d913ec5f23e60859")
+
+    def test_add_409_adopts_existing_pulse_torrent(self):
+        from pulse.qbittorrent import QBittorrent, QBittorrentError
+        client = QBittorrent("http://qbit:8080")
+        with mock.patch.object(client, "ensure_category"), \
+                mock.patch.object(
+                    client, "_add_magnet",
+                    side_effect=QBittorrentError(
+                        "qBittorrent HTTP 409 on /torrents/add: Conflict")):
+            self.assertEqual(
+                client.add_magnet(self.MAGNET, "/pulse-library/movies", 31),
+                "da8bd3bae03d37c07506db8f98ce15063c4b40c1")
+
+    def test_non_pulse_torrent_never_matched_or_touched(self):
+        from pulse.qbittorrent import QBittorrent, QBittorrentError
+        client = QBittorrent("http://qbit:8080")
+        # list_pulse only returns category=pulse, so a same-hash
+        # torrent in the user's own category is invisible/refused.
+        with mock.patch.object(client, "list_pulse", return_value=[]):
+            self.assertIsNone(client.get(
+                "da8bd3bae03d37c07506db8f98ce15063c4b40c1"))
+            with self.assertRaises(QBittorrentError):
+                client.delete(
+                    "da8bd3bae03d37c07506db8f98ce15063c4b40c1",
+                    delete_files=True)
