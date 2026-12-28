@@ -3,7 +3,7 @@ aria2p==0.12.1
 gdown==5.2.0
 uvloop==0.21.0
 cryptg==0.4.0
-fastapi==0.115.6
+fastapi==0.168.5
 uvicorn==0.32.1
 python-multipart==0.0.19
 itsdangerous==2.2.0
