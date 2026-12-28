@@ -30,7 +30,7 @@ from . import jellyfin as jellyfin_mod
 from .aria2_client import Aria2
 from .auth import SESSION_MAX_AGE, SessionSigner, WebConfig, hash_password, verify_password
 from .config import (LIBRARY_FOLDERS, PANEL_SETTINGS_DEFAULTS, Settings,
-                     load_panel_settings, secure_permissions)
+                     load_panel_settings, rotate_log, secure_permissions)
 from .downloaders import cleanup_cancelled_job
 from .jobs import JobStore
 from .netguard import ip_allowed
@@ -72,6 +72,7 @@ class BotProcess:
         env["BOT_BASE_DIR"] = str(self.settings.data_dir)
         env["LIBRARY_ROOT"] = str(self.settings.library_root)
         self.settings.log_dir.mkdir(parents=True, exist_ok=True)
+        rotate_log(self.settings.bot_log)
         self._log_handle = open(self.settings.bot_log, "ab", buffering=0)
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "pulse.bot"],

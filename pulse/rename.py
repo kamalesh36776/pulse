@@ -193,14 +193,19 @@ def purge_torrent_leftovers(dest: str | Path) -> None:
     Media files are kept; this only removes control files so finished
     torrents vanish from the library.
     """
-    root = Path(dest)
+    root = Path(dest).resolve()
     if not root.exists():
         return
     candidates = list(root.glob("*.aria2")) + list(root.glob("*.torrent"))
     for child in root.iterdir():
-        if child.is_dir():
+        # Never follow a symlinked subfolder out of dest.
+        if child.is_dir() and not child.is_symlink():
             candidates += list(child.glob("*.aria2")) + list(child.glob("*.torrent"))
     for path in candidates:
+        # A symlinked control file pointing outside dest must not
+        # delete its target; only unlink links/files inside dest.
+        if not path.resolve().is_relative_to(root) and not path.is_symlink():
+            continue
         try:
             path.unlink()
         except OSError as exc:

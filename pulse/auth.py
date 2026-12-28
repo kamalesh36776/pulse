@@ -27,23 +27,39 @@ log = logging.getLogger(__name__)
 SESSION_MAX_AGE = 60 * 60 * 24 * 14  # 14 days, as before
 
 
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
+
+
 def hash_password(password: str, salt: bytes | None = None) -> str:
-    """Hash a password as ``salt_hex$scrypt_hex`` (original format)."""
+    """Hash as ``scrypt$n$r$p$salt_hex$hash_hex`` (params stored, so
+    they can be raised later without breaking existing logins)."""
     salt = salt or secrets.token_bytes(16)
-    derived = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-    return f"{salt.hex()}${derived.hex()}"
+    derived = hashlib.scrypt(password.encode(), salt=salt,
+                             n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P)
+    return (f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}"
+            f"${salt.hex()}${derived.hex()}")
 
 
 def verify_password(password: str, stored: str) -> bool:
-    """Constant-time check of a password against the stored hash."""
+    """Constant-time check; accepts the legacy ``salt$hash`` format."""
     if not stored or "$" not in stored:
         return False
-    salt_hex, _, hash_hex = stored.partition("$")
+    parts = stored.split("$")
     try:
-        salt = bytes.fromhex(salt_hex)
+        if parts[0] == "scrypt" and len(parts) == 6:
+            n, r, p_ = int(parts[1]), int(parts[2]), int(parts[3])
+            # Sanity-bound stored params against a tampered web.json.
+            if not (2**10 <= n <= 2**20 and 1 <= r <= 32 and 1 <= p_ <= 16):
+                return False
+            salt, hash_hex = bytes.fromhex(parts[4]), parts[5]
+        elif len(parts) == 2:  # legacy format, params were fixed
+            n, r, p_ = SCRYPT_N, SCRYPT_R, SCRYPT_P
+            salt, hash_hex = bytes.fromhex(parts[0]), parts[1]
+        else:
+            return False
     except ValueError:
         return False
-    candidate = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    candidate = hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p_)
     return hmac.compare_digest(candidate.hex(), hash_hex)
 
 

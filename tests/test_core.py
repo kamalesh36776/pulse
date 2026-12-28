@@ -402,15 +402,18 @@ class TestNetguardAndUpdates(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-        def fake_open(request, timeout=None):
-            seen["url"] = request.full_url
-            seen["auth"] = request.get_header("Authorization")
-            return Resp(json.dumps({"tag_name": "v99.0.0", "html_url": "x"}).encode())
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                seen["url"] = request.full_url
+                seen["auth"] = request.get_header("Authorization")
+                return Resp(json.dumps(
+                    {"tag_name": "v99.0.0", "html_url": "x"}).encode())
 
         with mock.patch.dict(
             os.environ,
             {"PULSE_GITHUB_REPO": "owner/pulse", "PULSE_GITHUB_TOKEN": "test-token"},
-        ), mock.patch.object(updates.urllib.request, "urlopen", fake_open):
+        ), mock.patch.object(updates.urllib.request, "build_opener",
+                             lambda *a: FakeOpener()):
             result = updates.check_for_update(force=True)
         self.assertEqual(seen["auth"], "Bearer test-token")
         self.assertTrue(seen["url"].startswith("https://api.github.com/"))
@@ -419,12 +422,15 @@ class TestNetguardAndUpdates(unittest.TestCase):
 
         updates._CACHE.update(at=0.0, repo=None, result=None)
 
-        def not_found(request, timeout=None):
-            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)
+        class NotFoundOpener:
+            def open(self, request, timeout=None):
+                raise urllib.error.HTTPError(
+                    request.full_url, 404, "Not Found", None, None)
 
         with mock.patch.dict(
             os.environ, {"PULSE_GITHUB_REPO": "owner/pulse"}, clear=False
-        ), mock.patch.object(updates.urllib.request, "urlopen", not_found):
+        ), mock.patch.object(updates.urllib.request, "build_opener",
+                             lambda *a: NotFoundOpener()):
             os.environ.pop("PULSE_GITHUB_TOKEN", None)
             result = updates.check_for_update(force=True)
         self.assertFalse(result["update_available"])
@@ -2229,3 +2235,51 @@ class Test271QBit5x(unittest.TestCase):
             _ensure_dest_writable(str(dest))
             self.assertTrue(dest.is_dir())
             self.assertEqual(dest.stat().st_mode & 0o777, 0o777)
+
+
+class Test272DeepSeekReview(unittest.TestCase):
+    def test_scrypt_params_stored_and_legacy_verifies(self):
+        stored = hash_password("hunter2")
+        self.assertTrue(stored.startswith("scrypt$16384$8$1$"))
+        self.assertTrue(verify_password("hunter2", stored))
+        self.assertFalse(verify_password("wrong", stored))
+        import hashlib as _h
+        salt = bytes.fromhex("00" * 16)
+        legacy = f"{salt.hex()}${_h.scrypt(b'hunter2', salt=salt, n=2**14, r=8, p=1).hex()}"
+        self.assertTrue(verify_password("hunter2", legacy))
+        self.assertFalse(verify_password("hunter2", "scrypt$999999999$8$1$00$00"))
+
+    def test_purge_never_follows_symlink_out_of_dest(self):
+        from pulse.rename import purge_torrent_leftovers
+        with tempfile.TemporaryDirectory() as td:
+            root, outside = Path(td) / "dest", Path(td) / "outside"
+            root.mkdir(); outside.mkdir()
+            victim = outside / "keep.torrent"; victim.write_text("x")
+            (root / "linkdir").symlink_to(outside, target_is_directory=True)
+            junk = root / "a.aria2"; junk.write_text("x")
+            purge_torrent_leftovers(root)
+            self.assertTrue(victim.exists())
+            self.assertFalse(junk.exists())
+
+    def test_semver_compare(self):
+        from pulse.updates import _parse_version
+        self.assertGreater(_parse_version("v2.10.0"), _parse_version("2.9.0"))
+        self.assertLess(_parse_version("2.7.0-rc1"), _parse_version("2.7.0"))
+        self.assertGreater(_parse_version("2.7.0"), _parse_version("2.7.0-rc.2"))
+
+    def test_command_grammar_edges(self):
+        p = parse_message("/p /anime /movies https://example.com/a.mkv")
+        self.assertEqual((p.kind, p.folder, p.priority), ("download", "anime", True))
+        p = parse_message("https://example.com/a.mkv /p")
+        self.assertEqual((p.kind, p.priority), ("download", False))
+        self.assertEqual(parse_message("/p").kind, "ignore")
+        self.assertEqual(parse_message("/foo").kind, "ignore")
+        self.assertEqual(parse_message("/ANIME https://example.com/a.mkv").folder, "anime")
+
+    def test_log_rotation(self):
+        from pulse.config import rotate_log
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "bot.log"; log.write_bytes(b"x" * 100)
+            rotate_log(log, max_bytes=50)
+            self.assertFalse(log.exists())
+            self.assertTrue((Path(td) / "bot.log.1").exists())

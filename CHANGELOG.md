@@ -4,6 +4,27 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.2] - 2026-12-28
+
+### Fixed
+- External design review (DeepSeek) verified point by point; real
+  findings fixed: scrypt parameters now stored with the hash
+  (legacy hashes still verify), torrent-leftover purge never follows
+  symlinks out of the destination, update checker never follows
+  redirects (token stays on api.github.com), caps response at 1 MB,
+  and compares SemVer properly including prereleases
+  (2.7.0-rc1 < 2.7.0 < 2.10.0), bot/aria2 logs rotate past 10 MB.
+- Command-grammar edge cases pinned by tests (/p /anime /movies
+  link, link-then-/p, /p alone, unknown /foo).
+- Already handled / not applicable, verified in code: root shims are
+  one-liners, no privileged container (host Samba, no-new-privileges),
+  netguard uses socket peer only (no X-Forwarded-For), cookie secret
+  persisted with server-side 14-day expiry, SQLite WAL + 30 s busy
+  timeout + BEGIN IMMEDIATE claims, Telegram resume keyed by document
+  identity with size validation, aria2 RPC unpublished on localhost,
+  gdrive cookie failure falls back to gdown, entrypoint execs the
+  panel as PID 1 and shutdown stops the bot gracefully.
+
 ## [Unreleased]
 
 ## [2.7.1] - 2026-12-28

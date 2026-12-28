@@ -209,3 +209,18 @@ def load_panel_settings(data_dir: Path) -> dict:
         except Exception:
             pass
     return out
+
+
+def rotate_log(path: Path, max_bytes: int = 10 * 1024 * 1024,
+               keep: int = 5) -> None:
+    """Size-based rotation for bot/aria2 logs (called at startup)."""
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        for i in range(keep - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{i}")
+            if src.exists():
+                src.replace(path.with_name(f"{path.name}.{i + 1}"))
+        path.replace(path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass

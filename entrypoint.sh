@@ -9,6 +9,10 @@ LOG_DIR="${DATA}/logs"
 
 mkdir -p "$DATA" "$LOG_DIR" \
   "$LIB/movies" "$LIB/series" "$LIB/anime" "$LIB/4k" "$LIB/songs"
+# Rotate aria2 log past 10 MB so it cannot fill the disk.
+if [[ -f "$LOG_DIR/aria2c.log" ]] && [[ $(stat -c%s "$LOG_DIR/aria2c.log" 2>/dev/null || echo 0) -gt 10485760 ]]; then
+  mv -f "$LOG_DIR/aria2c.log" "$LOG_DIR/aria2c.log.1"
+fi
 
 # Secret-bearing files are owner-only, always.
 for f in "$DATA/telegram.session" "$DATA/telegram.session-journal" \

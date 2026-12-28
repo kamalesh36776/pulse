@@ -22,12 +22,26 @@ _CACHE: dict = {"at": 0.0, "repo": None, "result": None}
 CACHE_TTL = 3600  # 1 hour
 
 
-def _parse_version(tag: str) -> tuple[int, ...]:
+def _parse_version(tag: str) -> tuple:
+    """SemVer-ish key: 2.10.0 > 2.9.0, and 2.7.0-rc1 < 2.7.0."""
+    core, _, pre = tag.strip().lstrip("vV").partition("-")
     parts = []
-    for piece in tag.lstrip("vV").split("."):
+    for piece in core.split("."):
         digits = "".join(c for c in piece if c.isdigit())
         parts.append(int(digits) if digits else 0)
-    return tuple(parts) or (0,)
+    while len(parts) < 3:
+        parts.append(0)
+    # Release (no prerelease) sorts after any prerelease of same core.
+    pre_key = (1,) if not pre else (0, tuple(
+        (0, int(x)) if x.isdigit() else (1, x) for x in pre.split(".")))
+    return (*parts, pre_key)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: the token must only go to api.github.com."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def check_for_update(repo: str | None = None, force: bool = False) -> dict:
@@ -61,8 +75,9 @@ def check_for_update(repo: str | None = None, force: bool = False) -> dict:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=6) as resp:
-            data = json.loads(resp.read())
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(request, timeout=6) as resp:
+            data = json.loads(resp.read(1_000_000))  # 1 MB cap
     except urllib.error.HTTPError as exc:
         log.info("Update check failed: HTTP %s", exc.code)
         if exc.code == 404:
