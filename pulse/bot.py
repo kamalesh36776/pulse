@@ -26,6 +26,11 @@ from .qbittorrent import client_from_env
 log = logging.getLogger("pulse.bot")
 
 
+def _plain(text: str) -> str:
+    """Strip markdown markers for Bot API plain-text sends."""
+    return (text or "").replace("**", "").replace("`", "")
+
+
 def _performance_warnings() -> list[str]:
     warnings = []
     try:
@@ -49,11 +54,13 @@ class _BotApiMessage:
         self.id = message_id
 
     async def edit(self, text, parse_mode=None, buttons=None):
-        await self._service._bot_api("editMessageText", {
-            "chat_id": self.chat_id, "message_id": self.id,
-            "text": text.replace("**", "*"), "parse_mode": "Markdown",
-            "reply_markup": buttons,
-        })
+        # Plain text: legacy Markdown 400s on release names
+        # (underscores/brackets) and null reply_markup is invalid.
+        payload = {"chat_id": self.chat_id, "message_id": self.id,
+                   "text": _plain(text)}
+        if buttons:
+            payload["reply_markup"] = buttons
+        await self._service._bot_api("editMessageText", payload)
 
 class BotService:
     """Owns the Telegram client, job queue and worker pool."""
@@ -146,6 +153,7 @@ class BotService:
     async def _bot_api(self, method: str, payload: dict):
         """Call the Telegram Bot API (stdlib, off the event loop)."""
         import json as _json
+        import urllib.error
         import urllib.request
 
         def _call():
@@ -153,8 +161,15 @@ class BotService:
                 f"https://api.telegram.org/bot{self.bot_token}/{method}",
                 data=_json.dumps(payload).encode(),
                 headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                return _json.loads(resp.read())
+            try:
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    return _json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                try:
+                    return _json.loads(exc.read())
+                except Exception:
+                    raise RuntimeError(
+                        f"Bot API HTTP {exc.code}") from exc
 
         result = await asyncio.to_thread(_call)
         if not result.get("ok"):
@@ -297,10 +312,11 @@ class BotService:
             if msg is not None:
                 await msg.edit(text, parse_mode="md", buttons=buttons)
             elif self.bot_token:
-                sent = await self._bot_api("sendMessage", {
-                    "chat_id": self.channel_ids[0],
-                    "text": text.replace("**", "*"),
-                    "parse_mode": "Markdown", "reply_markup": buttons})
+                payload = {"chat_id": self.channel_ids[0],
+                           "text": _plain(text)}
+                if buttons:
+                    payload["reply_markup"] = buttons
+                sent = await self._bot_api("sendMessage", payload)
                 self._panel_msg = _BotApiMessage(
                     self, self.channel_ids[0], sent["message_id"])
             else:
@@ -337,13 +353,15 @@ class BotService:
             try:
                 if self.bot_token:
                     try:
-                        sent = await self._bot_api("sendMessage", {
+                        payload = {
                             "chat_id": self.channel_ids[0],
-                            "text": text.replace("**", "*"),
-                            "parse_mode": "Markdown",
+                            "text": _plain(text),
                             "reply_to_message_id": getattr(event, "id", None),
-                            "reply_markup": self._buttons_for(text),
-                        })
+                        }
+                        btns = self._buttons_for(text)
+                        if btns:
+                            payload["reply_markup"] = btns
+                        sent = await self._bot_api("sendMessage", payload)
                         return _BotApiMessage(
                             self, self.channel_ids[0], sent["message_id"])
                     except Exception as exc:

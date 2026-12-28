@@ -236,7 +236,7 @@ class QBittorrent:
     def _add_magnet(self, url: str, save_path: str, job_id: int) -> None:
         self._call("/torrents/add", {
             "urls": url, "category": CATEGORY, "savepath": save_path,
-            "tags": f"pulse-job-{job_id}", "paused": "false",
+            "tags": f"pulse-job-{job_id}", "paused": "false", "stopped": "false",
             "autoTMM": "false", "useDownloadPath": "false",
         })
 
@@ -246,16 +246,32 @@ class QBittorrent:
         self.ensure_category()
         self._call("/torrents/add", {
             "category": CATEGORY, "savepath": save_path,
-            "tags": f"pulse-job-{job_id}", "paused": "false",
+            "tags": f"pulse-job-{job_id}", "paused": "false", "stopped": "false",
             "autoTMM": "false", "useDownloadPath": "false",
         }, files={"torrents": (Path(path).name, data)})
         return torrent_infohash(data) or ""
 
+    def _control(self, new: str, old: str, infohash: str) -> None:
+        """qBittorrent 5.x renamed pause/resume -> stop/start and
+        REMOVED the old endpoints (404 live on 5.3.2, jobs 32-34).
+        Try the 5.x name first, fall back for 4.x servers."""
+        hashes = self._resolved(infohash)
+        try:
+            self._call(new, {"hashes": hashes})
+        except QBittorrentError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            self._call(old, {"hashes": hashes})
+
     def pause(self, infohash: str) -> None:
-        self._call("/torrents/pause", {"hashes": self._resolved(infohash)})
+        self._control("/torrents/stop", "/torrents/pause", infohash)
 
     def resume(self, infohash: str) -> None:
-        self._call("/torrents/resume", {"hashes": self._resolved(infohash)})
+        self._control("/torrents/start", "/torrents/resume", infohash)
+
+    def recheck(self, infohash: str) -> None:
+        self._call("/torrents/recheck",
+                   {"hashes": self._resolved(infohash)})
 
     def delete(self, infohash: str, delete_files: bool = False) -> None:
         self._call("/torrents/delete", {

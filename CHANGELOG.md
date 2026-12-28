@@ -6,6 +6,24 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-28
+
+### Fixed
+- Real qBittorrent 5.x API differences the fake-API tests missed
+  (live, jobs 32-34): pause/resume endpoints were removed in
+  qBittorrent 5.x — Pulse now uses stop/start with 4.x fallback,
+  and sends stopped=false on add. Library destination dirs are
+  created/chmodded writable for qBittorrent's uid before adding
+  (root-owned 755 dirs put every torrent into state=error once
+  useDownloadPath=false). Error/missingFiles state now triggers
+  one recheck+start recovery per watch instead of a bare retry
+  loop, and surfaces save_path on failure. Telegram panel card
+  sends plain text via Bot API (legacy Markdown 400'd on release
+  names; null reply_markup omitted) and Bot API error
+  descriptions are no longer swallowed. Tests now model the
+  qBittorrent 5.3.2 API shapes (stop/start, old endpoints 404,
+  stoppedDL, recheck recovery).
+
 ## [2.7.0] - 2026-12-28
 
 ### Added

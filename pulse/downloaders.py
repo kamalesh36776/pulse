@@ -561,6 +561,18 @@ async def _resume_or_add(ctx: JobContext, msg: Any, icon: str, title: str,
     await _watch_aria2(ctx, msg, download, icon, title)
 
 
+def _ensure_dest_writable(dest: str) -> None:
+    """Library subdirs were root-owned 755; qBittorrent (uid 1000)
+    could not write save_path once useDownloadPath=false, so every
+    torrent landed in state=error (jobs 32-34). Create + chmod
+    permissive, best effort (Pulse container runs as root)."""
+    try:
+        d = Path(dest)
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o777)
+    except OSError as exc:
+        log.warning("dest %s not made writable: %s", dest, exc)
+
 def _qbit_save_path(ctx: JobContext) -> str:
     """Save path as qBittorrent sees it (library mounted there)."""
     root = (ctx.env.get("QBIT_LIBRARY_ROOT") or "/pulse-library").rstrip("/")
@@ -625,6 +637,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
     last_ui = 0.0
     fail_count = 0
     pause_applied: bool | None = None
+    error_recovered = False
 
     def enforce_pause() -> None:
         nonlocal pause_applied
@@ -672,12 +685,29 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
                 int(current.get("num_leechs") or 0)
             name = str(current.get("name") or "")
             if state in ("error", "missingFiles"):
-                raise RuntimeError(f"qBittorrent reported state {state}.")
+                if not error_recovered:
+                    # One recovery per watch: fix dest perms, recheck
+                    # + start. Permission errors (jobs 32-34) clear
+                    # this way; a bare retry loop never did.
+                    error_recovered = True
+                    _ensure_dest_writable(ctx.dest)
+                    log.warning(
+                        "Job #%s qBittorrent state %s; recheck+start",
+                        ctx.job_id, state)
+                    await asyncio.to_thread(qbit.recheck, infohash)
+                    await asyncio.sleep(3)
+                    await asyncio.to_thread(qbit.resume, infohash)
+                    pause_applied = False
+                    continue
+                raise RuntimeError(
+                    f"qBittorrent reported state {state} "
+                    f"(save_path={current.get('save_path')}); "
+                    "recheck+start did not clear it.")
             if state in ("moving", "checkingUP", "checkingDL",
                          "checkingResumeData"):
                 continue  # qBittorrent still moving/checking files
             complete = progress >= 1.0 or state in (
-                "uploading", "stalledUP", "pausedUP", "forcedUP", "queuedUP")
+                "uploading", "stalledUP", "pausedUP", "stoppedUP", "forcedUP", "queuedUP")
             if complete and total:
                 files = await asyncio.to_thread(qbit.files, infohash)
                 paths = _qbit_file_paths(ctx, current, files)
@@ -762,6 +792,7 @@ async def _watch_qbittorrent(ctx: JobContext, msg: Any,
 
 
 async def _qbit_magnet(ctx: JobContext, msg: Any) -> None:
+    _ensure_dest_writable(ctx.dest)
     qbit = ctx.qbittorrent()
     infohash = ctx.meta.get("qbit_hash") or magnet_infohash(ctx.meta["url"])
     existing = None
@@ -841,6 +872,7 @@ async def torrent_dl(ctx: JobContext) -> None:
         if not result or not os.path.exists(torrent_path) or os.path.getsize(torrent_path) == 0:
             raise RuntimeError("Telegram returned an empty torrent attachment.")
         if ctx.use_qbittorrent():
+            _ensure_dest_writable(ctx.dest)
             infohash = await asyncio.to_thread(
                 ctx.qbittorrent().add_torrent_file, torrent_path,
                 _qbit_save_path(ctx), ctx.job_id)

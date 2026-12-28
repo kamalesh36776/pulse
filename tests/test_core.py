@@ -1660,8 +1660,18 @@ class FakeQBitServer:
                 }
                 return b"Ok."
             if path in ("/torrents/pause", "/torrents/resume"):
+                # qBittorrent 5.x removed these (404 live on 5.3.2)
+                from pulse.qbittorrent import QBittorrentError
+                raise QBittorrentError(
+                    f"qBittorrent HTTP 404 on {path}: Not Found")
+            if path in ("/torrents/stop", "/torrents/start"):
                 t = self.torrents[data["hashes"]]
-                t["state"] = "pausedDL" if "pause" in path else "downloading"
+                t["state"] = "stoppedDL" if "stop" in path else "downloading"
+                return b""
+            if path == "/torrents/recheck":
+                t = self.torrents[data["hashes"]]
+                if t["state"] in ("error", "missingFiles"):
+                    t["state"] = "stoppedDL"
                 return b""
             if path == "/torrents/delete":
                 self.torrents.pop(data["hashes"], None)
@@ -1696,7 +1706,7 @@ class Test260QBittorrent(unittest.TestCase):
         self.assertEqual(t["tags"], "pulse-job-42")
         self.assertEqual(t["save_path"], "/pulse-library/movies")
         client.pause(h)
-        self.assertEqual(server.torrents[h]["state"], "pausedDL")
+        self.assertEqual(server.torrents[h]["state"], "stoppedDL")
         client.resume(h)
         self.assertEqual(server.torrents[h]["state"], "downloading")
         client.delete(h, delete_files=True)
@@ -2126,3 +2136,96 @@ class Test270PanelCard(unittest.TestCase):
         asyncio.run(svc._on_bot_callback({"id": "2", "from": {"id": 99},
             "data": "pulse:cancel:5", "message": {}}))
         self.assertNotIn("cancel:5", calls)
+
+
+class Test271QBit5x(unittest.TestCase):
+    HASH = "c" * 40
+    MAGNET = f"magnet:?xt=urn:btih:{HASH}&dn=www.1TamilMV.de_-_Movie_[2026]"
+
+    def _client(self, server):
+        from pulse.qbittorrent import QBittorrent
+        return server.transport(QBittorrent("http://qbit:8080", "u", "p"))
+
+    def test_stop_start_used_old_endpoints_404(self):
+        server = FakeQBitServer()
+        client = self._client(server)
+        h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 32)
+        client.pause(h); client.resume(h)
+        paths = [p for p, _ in server.calls]
+        self.assertIn("/torrents/stop", paths)
+        self.assertIn("/torrents/start", paths)
+        self.assertNotIn("/torrents/pause", paths)
+
+    def test_fallback_to_pause_resume_on_4x(self):
+        from pulse.qbittorrent import QBittorrentError
+        server = FakeQBitServer()
+        client = self._client(server)
+        h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 32)
+        orig = client._request
+        def fake(path, data=None, files=None):
+            if path in ("/torrents/stop", "/torrents/start"):
+                raise QBittorrentError(f"qBittorrent HTTP 404 on {path}")
+            if path in ("/torrents/pause", "/torrents/resume"):
+                server.torrents[data["hashes"]]["state"] = (
+                    "pausedDL" if "pause" in path else "downloading")
+                return b""
+            return orig(path, data, files)
+        client._request = fake
+        client.pause(h)
+        self.assertEqual(server.torrents[h]["state"], "pausedDL")
+        client.resume(h)
+        self.assertEqual(server.torrents[h]["state"], "downloading")
+
+    def test_error_state_recheck_start_recovers(self):
+        import asyncio
+        from pulse.downloaders import JobContext, _watch_qbittorrent
+        server = FakeQBitServer()
+        client = self._client(server)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"; dest.mkdir()
+            h = client.add_magnet(self.MAGNET, "/pulse-library/movies", 33)
+            server.torrents[h]["state"] = "error"
+            server.torrents[h]["progress"] = 1.0
+            (dest / "Movie.2026.1080p.mkv").write_bytes(b"x" * 100)
+            store = JobStore(Path(tmp) / "jobs.db")
+            jid = store.enqueue({"type": "magnet", "url": self.MAGNET}, str(dest))
+            store.start_pending(jid, {"type": "magnet"})
+            edits = []
+            async def reply(event, text): edits.append(text); return object()
+            async def edit(msg, text, force=False): edits.append(text)
+            ctx = JobContext(job_id=jid, event=None, dest=str(dest),
+                             meta={"type": "magnet", "url": self.MAGNET},
+                             settings=Settings(data_dir=Path(tmp),
+                                               library_root=Path(tmp)),
+                             store=store, aria=None, tg=None,
+                             active={jid: {}},
+                             reply=reply, edit=edit,
+                             env={"TORRENT_ENGINE": "qbittorrent",
+                                  "QBIT_URL": "http://qbit:8080"},
+                             qbit=client)
+            asyncio.run(_watch_qbittorrent(ctx, object(), h))
+            self.assertEqual(store.get_state(jid), "done")
+            paths = [p for p, _ in server.calls]
+            self.assertIn("/torrents/recheck", paths)
+            self.assertIn("/torrents/start", paths)
+            store.close()
+
+    def test_panel_plain_text_tamilmv_name(self):
+        from pulse.bot import _plain
+        from pulse.panel_card import panel_keyboard, panel_text
+        name = "www.1TamilMV.de - Hail_Mary [2026] (DD+5.1 & AAC).mkv"
+        jobs = {32: {"text": f"🧲 **Torrent** · `#32`\n  📄 `{name}`",
+                     "name": name, "final": False}}
+        text = _plain(panel_text(jobs))
+        self.assertNotIn("**", text); self.assertNotIn("`", text)
+        self.assertIn("Hail_Mary", text)
+        kb = panel_keyboard(jobs)
+        self.assertLessEqual(len(kb["inline_keyboard"][0][0]["text"]), 64)
+
+    def test_ensure_dest_writable(self):
+        from pulse.downloaders import _ensure_dest_writable
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "movies"
+            _ensure_dest_writable(str(dest))
+            self.assertTrue(dest.is_dir())
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o777)
