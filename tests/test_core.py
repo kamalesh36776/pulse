@@ -2581,10 +2581,70 @@ class Test281ReviewerFixes(unittest.TestCase):
             self.assertIsNone(bot._log_handle)
 
     def test_app_js_renders_qbit_and_clears_secrets(self):
-        js = pathlib.Path("static/app.js").read_text()
+        js = (pathlib.Path(__file__).resolve().parent.parent / "static" / "app.js").read_text()
         self.assertIn("s.qbit", js)
         self.assertIn('$("#jfKey").value = ""', js)
         self.assertIn('$("#tgHash").value = ""', js)
+
+class Test282ReviewerFixes(unittest.IsolatedAsyncioTestCase):
+    def _ctx(self, tmp, job_id=11):
+        return Test273Staging()._ctx(tmp, job_id)
+
+    def test_finalize_bare_file_moves_companion_subtitles(self):
+        from pulse.downloaders import finalize_to_library
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, dest = self._ctx(tmp)
+            staging = ctx.ensure_staging()
+            movie = staging / "Inception.mkv"
+            movie.write_bytes(b"x")
+            sub = staging / "Inception.English.srt"
+            sub.write_text("hi")
+            other = staging / "Other.English.srt"
+            other.write_text("no")
+            renamed = finalize_to_library(ctx, [str(movie), str(sub)])
+            self.assertEqual(renamed, ["Inception.mkv"])
+            self.assertTrue((dest / "Inception.mkv").exists())
+            self.assertTrue((dest / "Inception.English.srt").exists())
+            self.assertFalse(staging.exists())
+
+    async def test_file_dl_duplicate_episode_skip_cleans_staging(self):
+        from types import SimpleNamespace
+
+        from pulse.downloaders import JobContext, file_dl
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp) / "series"
+            ep = dest / "Show" / "Season 02" / "Show - S02E03.mkv"
+            ep.parent.mkdir(parents=True)
+            ep.write_bytes(b"0123456789")
+            patches, states = [], []
+            store = SimpleNamespace(
+                patch_meta=lambda i, **k: patches.append(k),
+                set_state=lambda i, st: states.append(st),
+                get=lambda i: None)
+            document = SimpleNamespace(
+                size=10, id=1, access_hash=2,
+                attributes=[SimpleNamespace(file_name="Show.S02E03.mkv")])
+            event = SimpleNamespace(id=5, document=document)
+            async def reply(ev, text):
+                return SimpleNamespace(id=9)
+            ctx = JobContext(
+                job_id=3, event=event, dest=str(dest), meta={},
+                settings=SimpleNamespace(
+                    library_root=pathlib.Path(tmp),
+                    data_dir=pathlib.Path(tmp), ui_secs=10**12),
+                store=store, aria=None, tg=None, active={},
+                reply=reply, edit=None)
+            await file_dl(ctx)
+            self.assertEqual(states, ["done"])
+            self.assertTrue(any(k.get("progress") == 100 for k in patches))
+            self.assertFalse(ctx.staging_dir.exists())
+
+    def test_app_js_qbit_buttons_and_hybrid_hashes(self):
+        js = (pathlib.Path(__file__).resolve().parent.parent
+              / "static" / "app.js").read_text()
+        self.assertIn("q.hashes", js)
+        self.assertIn("pulse-job-${j.id}", js)
+        self.assertIn("qbitActions(q)", js)
 
 
 if __name__ == "__main__":

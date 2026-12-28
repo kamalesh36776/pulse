@@ -193,5 +193,5 @@ python3 -m unittest discover -s tests   # core suite, stdlib only
   HttpOnly, SameSite=Lax.
 - Filenames are sanitised and destinations whitelisted (no path
   traversal); subprocess calls use argument lists (no shell injection).
-- The container runs privileged for the in-container SMB server. If
-  you don't use SMB, you can drop `privileged`/`SYS_ADMIN` in compose.
+- The container is not privileged (`no-new-privileges`); Pulse reuses
+  the host's existing Samba server instead of running its own.

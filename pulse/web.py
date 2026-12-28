@@ -307,7 +307,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def library_info() -> dict:
         exists = settings.library_root.exists()
-        names = sorted(p.name for p in settings.library_root.iterdir()) if exists else []
+        names = sorted(p.name for p in settings.library_root.iterdir()
+                       if not p.name.startswith(".")) if exists else []
         serving = cached("smb", 20.0, smb.running)
         return {
             "path": str(settings.library_root),
@@ -431,6 +432,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 return [{
                     "hash": t.get("hash", ""),
+                    # Hybrid v1+v2: job meta may hold the v1 infohash
+                    # while qBittorrent reports the v2 hash — expose
+                    # every form so dedup/matching cannot miss.
+                    "hashes": [h for h in (t.get("hash"),
+                                           t.get("infohash_v1"),
+                                           t.get("infohash_v2")) if h],
+                    "tags": t.get("tags", ""),
                     "name": t.get("name", ""),
                     "status": t.get("state", ""),
                     "progress": round(
@@ -449,7 +457,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         qbit_downloads = cached("qbit_list", 2.0, _fetch_qbit)
         # aria2/qBit jobs appear in both lists; count speed once.
         aria_gids = {d["gid"] for d in aria_downloads}
-        qbit_hashes = {d["hash"] for d in qbit_downloads}
+        qbit_hashes = {h for d in qbit_downloads
+                       for h in (d.get("hashes") or [d["hash"]])}
         total_speed = sum(d["speed"] for d in aria_downloads) \
             + sum(d["speed"] for d in qbit_downloads) + sum(
                 (j.get("speed") or 0) for j in jobs
@@ -963,6 +972,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         root = settings.library_root.resolve()
         target = (root / path).resolve()
         if target != root and root not in target.parents:
+            return JSONResponse({"ok": False, "error": "bad path"}, status_code=400)
+        if target != root and any(
+                part.startswith(".")
+                for part in target.relative_to(root).parts):
+            # .pulse-staging etc. are internal, never browsable.
             return JSONResponse({"ok": False, "error": "bad path"}, status_code=400)
         if not target.is_dir():
             return JSONResponse({"ok": False, "error": "not a folder"}, status_code=404)

@@ -177,7 +177,20 @@ function render(s) {
   const jf = s.jellyfin || {};
   const activeJobs = (s.jobs || []).filter(j => j.state === "running" || j.state === "pending");
   const ariaGids = new Set((s.aria || []).map(d => d.gid));
-  const qbitHashes = new Set((s.qbit || []).map(q => q.hash));
+  const qbitHashes = new Set((s.qbit || []).flatMap(q => q.hashes || [q.hash]));
+  const qbitJob = (q) => (s.jobs || []).find(j =>
+    ["running", "pending", "cancel-requested"].includes(j.state) &&
+    ((j.qbit_hash && (q.hashes || [q.hash]).includes(j.qbit_hash)) ||
+     String(q.tags || "").split(",").map(t => t.trim())
+       .includes(`pulse-job-${j.id}`)));
+  const qbitActions = (q) => {
+    const j = qbitJob(q);
+    if (!j) return "";
+    return `${j.paused
+        ? `<button data-jobact="resume" data-jobid="${j.id}">Resume</button>`
+        : `<button data-jobact="pause" data-jobid="${j.id}">Pause</button>`}
+       <button data-job="${j.id}">Cancel</button>`;
+  };
   const nonAriaJobs = activeJobs.filter(j =>
     (!j.gid || !ariaGids.has(j.gid)) &&
     (!j.qbit_hash || !qbitHashes.has(j.qbit_hash)));
@@ -207,7 +220,7 @@ function render(s) {
        <button data-aria="${esc(d.gid)}" data-act="resume">Resume</button>
        <button data-aria="${esc(d.gid)}" data-act="cancel">Cancel</button>`))
     .concat((s.qbit || []).map(q =>
-      rowHtml(q.name || q.hash, `${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers · ${Math.round(Number(q.progress)||0)}%`, q.progress, "")))
+      rowHtml(q.name || q.hash, `${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers · ${Math.round(Number(q.progress)||0)}%`, q.progress, qbitActions(q))))
     .concat(nonAriaJobs.map(j =>
       rowHtml(`#${j.id} · ${j.name}`, `${j.type} · ${j.state} · ${bytes(j.done_bytes)} / ${bytes(j.total_bytes)} · ${bytes(j.speed)}/s`, j.progress,
         `<button data-job="${j.id}">Cancel</button>`)));
@@ -215,7 +228,7 @@ function render(s) {
     : `<div class="empty"><strong>Nothing moving yet</strong>Send a file or magnet in Telegram, or queue a link under Downloads.</div>`;
 
   $("#ariaList").innerHTML = ((s.aria || []).length || (s.qbit || []).length) ? (s.qbit || []).map(q =>
-    rowHtml(q.name || q.hash, `qBittorrent · ${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers`, q.progress, "")
+    rowHtml(q.name || q.hash, `qBittorrent · ${q.status} · ${bytes(q.done)} / ${bytes(q.total)} · ${bytes(q.speed)}/s · ${q.peers||0} peers`, q.progress, qbitActions(q))
   ).join("") + (s.aria || []).map(d =>
     rowHtml(d.name || d.gid, `${d.status} · ${bytes(d.done)} / ${bytes(d.total)} · ${bytes(d.speed)}/s`, d.progress,
       `<button data-aria="${esc(d.gid)}" data-act="pause">Pause</button>

@@ -466,6 +466,13 @@ class Test280Panel(unittest.TestCase):
                  self.client.get("/api/library").json()["entries"]]
         self.assertNotIn(".pulse-staging", names)
         self.assertIn("movies", names)
+        # Direct dot-path browse is rejected, and library_info
+        # folders (via /api/state) hide dot entries too.
+        bad = self.client.get("/api/library",
+                              params={"path": ".pulse-staging"})
+        self.assertEqual(bad.status_code, 400)
+        folders = self.client.get("/api/state").json()["library"]["folders"]
+        self.assertNotIn(".pulse-staging", folders)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,22 @@ All notable changes to Pulse are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.2] - 2026-12-29
+
+### Fixed
+- Reviewer pass on 2.8.1: bare-filename videos (no year/episode
+  folder) no longer lose their renamed companion subtitles in
+  staging finalization. Telegram duplicate skip now patches final
+  progress metadata, removes the per-job staging folder, and
+  detects TV episodes already in Show/Season XX/. Hybrid v1+v2
+  qBittorrent torrents are de-duplicated in /api/state speed and
+  the panel UI (all hash forms exposed); qBittorrent rows in
+  Overview/Downloads get Pause/Resume/Cancel buttons matched to
+  their Pulse job by hash or pulse-job tag. Library Browser
+  rejects direct dot-path browsing (.pulse-staging) and library
+  folder listing hides dot entries. Test app.js path is
+  CWD-independent; README no longer claims a privileged container.
+
 ## [2.8.1] - 2026-12-29
 
 ### Fixed

@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -493,17 +494,32 @@ def finalize_to_library(ctx: JobContext, paths: list,
             continue
         moved_tops.add(top)
         target = dest / top.name
-        if not target.exists():
+        if top.is_file():
+            # Bare file (no year/episode folder): renamed companion
+            # subtitles sit beside it in staging (Inception.English.srt)
+            # and are not in `renamed` — move them too or the rmtree
+            # below deletes them.
+            companions = [
+                c for c in sorted(top.parent.iterdir())
+                if c.is_file() and c != top
+                and c.suffix.lower() in (".srt", ".ass", ".vtt", ".sub")
+                and (c.stem == top.stem
+                     or c.stem.startswith(top.stem + "."))]
+            dst = collision_free(target)
+            shutil.move(str(top), str(dst))
+            for comp in companions:
+                suffix = comp.name[len(top.stem):]
+                shutil.move(str(comp), str(collision_free(
+                    dest / truncate_filename(dst.stem + suffix))))
+        elif not target.exists():
             shutil.move(str(top), str(target))
-        elif top.is_dir():
+        else:
             for src in sorted(top.rglob("*")):
                 if src.is_file():
                     dst = target / src.relative_to(top)
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst = collision_free(dst)
                     shutil.move(str(src), str(dst))
-        else:
-            shutil.move(str(top), str(collision_free(dest / top.name)))
     shutil.rmtree(staging, ignore_errors=True)
     return renamed
 
@@ -1321,11 +1337,22 @@ async def file_dl(ctx: JobContext) -> None:
         ctx.delete_later(skip_msg, 10)
         await asyncio.to_thread(ctx.refresh_jellyfin)
         return
-    # Duplicate already in library dest (bare or Movie (Year)/)?
-    for existing in (Path(ctx.dest) / name,
-                     Path(ctx.dest) / Path(name).stem / name):
+    # Duplicate already in library dest (bare, Movie (Year)/, or
+    # Show/Season XX/ for episodes)?
+    candidates = [Path(ctx.dest) / name,
+                  Path(ctx.dest) / Path(name).stem / name]
+    ep = re.match(r"(.+?) - S(\d{1,2})E\d{1,3}(?:-E\d{1,3})?\.",
+                  name)
+    if ep:
+        candidates.append(Path(ctx.dest) / ep.group(1)
+                          / f"Season {int(ep.group(2)):02d}" / name)
+    for existing in candidates:
         if total and existing.is_file() \
                 and existing.stat().st_size == total:
+            ctx.store.patch_meta(ctx.job_id, progress=100,
+                                 done_bytes=total, total_bytes=total,
+                                 speed=0)
+            shutil.rmtree(ctx.staging_dir, ignore_errors=True)
             ctx.store.set_state(ctx.job_id, "done")
             skip_msg = await ctx.reply(event, card("⚠️", "Skipped", ctx.job_id, [
                 f"📄 `{md_escape(name)}`",
